@@ -631,7 +631,11 @@ ucl_object_lua_fromelt(lua_State *L, int idx, ucl_string_flags_t flags)
 					obj = lua_ucl_object_get(L, idx);
 
 					if (obj) {
-						obj = ucl_object_ref(obj);
+						/* It has its own key and place, so it cannot be shared */
+						obj = ucl_object_copy(obj);
+						lua_pop(L, 1);
+
+						return obj;
 					}
 				}
 
@@ -1687,6 +1691,28 @@ lua_ucl_index(lua_State *L)
 	}
 }
 
+/*
+ * Gets a value to put into a container. An object has one key and one place, so
+ * a wrapped object that has them already is copied and not shared
+ */
+static ucl_object_t *
+lua_ucl_import_value(lua_State *L, int idx)
+{
+	ucl_object_t *obj = lua_ucl_object_get(L, idx);
+
+	if (obj == NULL) {
+		return ucl_object_lua_import(L, idx);
+	}
+
+	obj = ucl_object_copy(obj);
+
+	if (obj == NULL) {
+		luaL_error(L, "cannot copy an ucl object");
+	}
+
+	return obj;
+}
+
 static int
 lua_ucl_newindex(lua_State *L)
 {
@@ -1699,13 +1725,7 @@ lua_ucl_newindex(lua_State *L)
 			size_t keylen;
 			const char *key = lua_tolstring(L, 2, &keylen);
 
-			ucl_object_t *value_obj = lua_ucl_object_get(L, 3);
-			if (value_obj) {
-				value_obj = ucl_object_ref(value_obj);
-			}
-			else {
-				value_obj = ucl_object_lua_import(L, 3);
-			}
+			ucl_object_t *value_obj = lua_ucl_import_value(L, 3);
 
 			if (ucl_object_lookup_len(obj, key, keylen) != NULL) {
 				if (value_obj != NULL) {
@@ -1733,13 +1753,7 @@ lua_ucl_newindex(lua_State *L)
 			if (idx == 1 && obj->len == 0 && obj->value.ov == NULL) {
 				/* UCL preallocate arrays, but it is not a requirement once av is NULL */
 				obj->type = UCL_ARRAY;
-				ucl_object_t *value_obj = lua_ucl_object_get(L, 3);
-				if (value_obj) {
-					value_obj = ucl_object_ref(value_obj);
-				}
-				else {
-					value_obj = ucl_object_lua_import(L, 3);
-				}
+				ucl_object_t *value_obj = lua_ucl_import_value(L, 3);
 
 				if (value_obj == NULL) {
 					return luaL_error(L, "invalid value type: %s", lua_typename(L, lua_type(L, 3)));
@@ -1760,13 +1774,7 @@ lua_ucl_newindex(lua_State *L)
 		if (key_type == LUA_TNUMBER) {
 			lua_Integer idx = lua_tointeger(L, 2);
 
-			ucl_object_t *value_obj = lua_ucl_object_get(L, 3);
-			if (value_obj) {
-				value_obj = ucl_object_ref(value_obj);
-			}
-			else {
-				value_obj = ucl_object_lua_import(L, 3);
-			}
+			ucl_object_t *value_obj = lua_ucl_import_value(L, 3);
 
 			if (value_obj == NULL) {
 				return luaL_error(L, "invalid value type: %s", lua_typename(L, lua_type(L, 3)));
@@ -1812,13 +1820,7 @@ lua_ucl_newindex(lua_State *L)
 			size_t keylen;
 			const char *key = lua_tolstring(L, 2, &keylen);
 
-			ucl_object_t *value_obj = lua_ucl_object_get(L, 3);
-			if (value_obj) {
-				value_obj = ucl_object_ref(value_obj);
-			}
-			else {
-				value_obj = ucl_object_lua_import(L, 3);
-			}
+			ucl_object_t *value_obj = lua_ucl_import_value(L, 3);
 
 			if (value_obj) {
 				ucl_object_insert_key(obj, value_obj, key, keylen, true);
