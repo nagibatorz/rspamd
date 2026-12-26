@@ -2827,9 +2827,29 @@ ucl_parse_macro_arguments(struct ucl_parser *parser,
 			 * We have read the full body of arguments, so we need to parse and set
 			 * object from that
 			 */
+			if (parser->macro_depth >= UCL_MAX_RECURSION) {
+				ucl_set_err(parser, UCL_ENESTED, "maximum macro argument nesting limit reached",
+							&parser->err);
+				return NULL;
+			}
 			params_parser = ucl_parser_new(parser->flags);
+			if (params_parser == NULL) {
+				ucl_set_err(parser, UCL_EINTERNAL, "cannot allocate macro argument parser",
+							&parser->err);
+				return NULL;
+			}
+			/*
+			 * add_chunk counts the argument text itself, which belongs to
+			 * the current file. Only includes within it consume another level.
+			 * Bound nested argument parsers separately, even without includes.
+			 */
+			params_parser->recursion = parser->recursion - 1;
+			params_parser->macro_depth = parser->macro_depth + 1;
 			if (!ucl_parser_add_chunk(params_parser, c, args_len)) {
-				ucl_set_err(parser, UCL_ESYNTAX, "macro arguments parsing error",
+				const char *perr = ucl_parser_get_error(params_parser);
+
+				ucl_set_err(parser, UCL_ESYNTAX,
+							perr != NULL ? perr : "macro arguments parsing error",
 							&parser->err);
 			}
 			else {
@@ -3261,6 +3281,9 @@ ucl_state_machine(struct ucl_parser *parser)
 		case UCL_STATE_MACRO:
 			if (*chunk->pos == '(') {
 				macro_args = ucl_parse_macro_arguments(parser, chunk);
+				if (parser->state == UCL_STATE_ERROR) {
+					return false;
+				}
 				p = chunk->pos;
 				if (macro_args) {
 					SKIP_SPACES_COMMENTS(parser, chunk, p);
