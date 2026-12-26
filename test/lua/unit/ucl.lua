@@ -196,5 +196,16 @@ context("UCL manipulation", function()
     end))
   end)
 
+  test("Nested data is converted in both directions", function()
+    for _, brackets in ipairs({ { '{"a":', '}' }, { '[', ']' } }) do
+      local depth = 60
+      local str = brackets[1]:rep(depth) .. '1' .. brackets[2]:rep(depth)
+      local p = ucl.untrusted_parser()
+
+      assert_true(p:parse_string(str))
+      assert_equal(str, ucl.to_format(p:get_object(), 'json-compact'))
+    end
+  end)
+
   collectgarbage() -- To ensure we don't crash with asan
 end)

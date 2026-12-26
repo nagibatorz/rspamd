@@ -140,6 +140,9 @@ enum lua_ucl_push_flags {
 	LUA_UCL_CONVERT_NIL = (1u << 1u),
 };
 
+/* Lua stack slots for one level of nesting, with some to spare */
+#define LUA_UCL_STACK_PER_LEVEL 8
+
 /**
  * Push a single element of an object to lua
  * @param L
@@ -209,6 +212,8 @@ ucl_object_lua_push_object(lua_State *L, const ucl_object_t *obj,
 		return ucl_object_lua_push_array(L, obj, flags);
 	}
 
+	/* Each level of nesting has its table, a key and a value on the stack */
+	luaL_checkstack(L, LUA_UCL_STACK_PER_LEVEL, "too deep UCL object");
 	lua_createtable(L, 0, obj->len);
 	it = NULL;
 
@@ -235,6 +240,8 @@ ucl_object_lua_push_array(lua_State *L, const ucl_object_t *obj, int flags)
 	const ucl_object_t *cur;
 	ucl_object_iter_t it = NULL;
 	int i = 1, nelt = 0;
+
+	luaL_checkstack(L, LUA_UCL_STACK_PER_LEVEL, "too deep UCL array");
 
 	if (!(flags & LUA_UCL_ALLOW_ARRAY) || obj->next == NULL) {
 		/*
@@ -386,6 +393,11 @@ ucl_object_lua_fromtable(lua_State *L, int idx, ucl_string_flags_t flags)
 	if (idx < 0) {
 		/* For negative indicies we want to invert them */
 		idx = lua_gettop(L) + idx + 1;
+	}
+
+	if (!lua_checkstack(L, LUA_UCL_STACK_PER_LEVEL)) {
+		/* Not an error, as the callers hold objects that it would leak */
+		return NULL;
 	}
 
 	/* First, we check from metatable */
