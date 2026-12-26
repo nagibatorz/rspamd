@@ -22,6 +22,10 @@
 
 #include "ucl.h"
 
+#include <unistd.h>
+
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -121,6 +125,41 @@ TEST_SUITE("ucl objects")
 		CHECK(ucl_object_toint(ucl_object_lookup(values->next, "a")) == 2);
 	}
 
+	TEST_CASE("a merged object has all values of a repeated key")
+	{
+		auto top = parse_ucl("sect { a = 1 }\n", UCL_PARSER_DEFAULT);
+		auto add = parse_ucl("sect { obj { b = 1 }\n obj { b = 2 }\n num = 1; num = 2; a = 2 }\n",
+							 UCL_PARSER_DEFAULT);
+		REQUIRE(top);
+		REQUIRE(add);
+		/* It takes the reference */
+		REQUIRE(ucl_object_insert_key_merged(top.get(),
+											 ucl_object_ref(ucl_object_lookup(add.get(), "sect")),
+											 "sect", 0, true));
+		add.reset();
+
+		std::unique_ptr<unsigned char, decltype(&free)>
+			out{ucl_object_emit(top.get(), UCL_EMIT_JSON_COMPACT), free};
+		CHECK(std::string{reinterpret_cast<const char *>(out.get())} ==
+			  R"({"sect":{"a":[1,2],"obj":[{"b":1},{"b":2}],"num":[1,2]}})");
+	}
+
+	TEST_CASE("an object with a destructor is not copied")
+	{
+		int released = 0;
+		const auto dtor = [](void *ud) { ++*static_cast<int *>(ud); };
+
+		ucl_obj_ptr top{ucl_object_typed_new(UCL_OBJECT)};
+		ucl_object_insert_key(top.get(), ucl_object_fromint(1), "a", 0, false);
+		ucl_object_insert_key(top.get(), ucl_object_new_userdata(dtor, nullptr, &released),
+							  "ud", 0, false);
+
+		CHECK(ucl_object_copy(top.get()) == nullptr);
+		CHECK(released == 0);
+		top.reset();
+		CHECK(released == 1);
+	}
+
 	TEST_CASE("an array of repeated keys does not need its first value")
 	{
 		auto top = parse_ucl(R"({"SYM": 1, "SYM": 2})", UCL_PARSER_SAFE_FLAGS);
@@ -164,6 +203,59 @@ TEST_SUITE("ucl objects")
 		SUBCASE("an enclosing object")
 		{
 			CHECK_FALSE(parse_ucl("base { a = 1; in { .inherit \"base\"; } }\n", UCL_PARSER_DEFAULT));
+		}
+	}
+
+	TEST_CASE("names of included files as keys")
+	{
+		namespace fs = std::filesystem;
+		/* The names start at different offsets of the paths */
+		const auto dir = fs::temp_directory_path() / ("rspamd-ucl-" + std::to_string(getpid()));
+		for (const auto *name: {"a/one.conf", "longer/two.conf", "z/three.ucl"}) {
+			fs::create_directories((dir / name).parent_path());
+			std::ofstream{dir / name} << "v = 1;\n";
+		}
+
+		auto top = parse_ucl(".include(glob=true; prefix=true) \"" + dir.string() + "/*/*\"\n",
+							 UCL_PARSER_DEFAULT);
+		fs::remove_all(dir);
+		REQUIRE(top);
+		CHECK(keys_of(top.get()) == "one two three ");
+	}
+
+	TEST_CASE("msgpack containers")
+	{
+		using namespace std::string_view_literals;
+		const auto parse = [](std::string_view in) -> std::string {
+			auto top = parse_ucl(in, UCL_PARSER_SAFE_FLAGS, UCL_PARSE_MSGPACK);
+
+			if (!top) {
+				return "error";
+			}
+
+			std::unique_ptr<unsigned char, decltype(&free)>
+				out{ucl_object_emit(top.get(), UCL_EMIT_JSON_COMPACT), free};
+			return reinterpret_cast<const char *>(out.get());
+		};
+
+		SUBCASE("an empty document")
+		{
+			CHECK(parse("\x80"sv) == "{}");
+			CHECK(parse("\x90"sv) == "[]");
+			CHECK(parse("\xde\0\0"sv) == "{}");
+			CHECK(parse("\xdd\0\0\0\0"sv) == "[]");
+			CHECK(parse("\x80\x80"sv) == "error");
+			CHECK(parse("\x81"sv) == "error");
+			CHECK(parse("\x81\xa1\x61\x80"sv) == R"({"a":{}})");
+		}
+
+		SUBCASE("extension types are skipped")
+		{
+			/* fixext1 of type 1 */
+			CHECK(parse("\x92\xd4\x01\x00\x05"sv) == "[5]");
+			CHECK(parse("\x92\x05\xd4\x01\x00"sv) == "[5]");
+			CHECK(parse("\x82\xa1\x61\xd4\x01\x00\xa1\x62\x02"sv) == R"({"b":2})");
+			CHECK(parse("\x82\xa1o\x81\xa1\x61\xd4\x01\x00\xa1z\x09"sv) == R"({"o":{},"z":9})");
 		}
 	}
 

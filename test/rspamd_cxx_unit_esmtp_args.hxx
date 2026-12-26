@@ -186,6 +186,14 @@ TEST_SUITE("esmtp_args")
 		}
 	}
 
+	TEST_CASE("v3 metadata that is empty")
+	{
+		using namespace rspamd_esmtp_args_test;
+		task_holder json, msgpack;
+		CHECK(json.metadata("{}", true));
+		CHECK(msgpack.metadata("\x80", true, "application/msgpack"));
+	}
+
 	TEST_CASE("v3 metadata with strings as binary data")
 	{
 		using namespace rspamd_esmtp_args_test;
