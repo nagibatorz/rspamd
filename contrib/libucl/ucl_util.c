@@ -2871,7 +2871,8 @@ ucl_object_insert_key_common(ucl_object_t *top, ucl_object_t *elt,
 			else if (found->type == UCL_OBJECT && elt->type == UCL_OBJECT) {
 				/* Mix two hashes */
 				while ((cur = ucl_object_iterate(elt, &it, true)) != NULL) {
-					tmp = ucl_object_ref(cur);
+					/* A reference to the head does not hold the rest of a chain */
+					tmp = cur->next != NULL ? ucl_object_copy(cur) : ucl_object_ref(cur);
 					if (!ucl_object_insert_key_common(found, tmp, cur->key,
 													  cur->keylen, copy_key, true, false)) {
 						ucl_object_unref(tmp);
