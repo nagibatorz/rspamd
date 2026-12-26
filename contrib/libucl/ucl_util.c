@@ -1270,6 +1270,7 @@ static bool
 ucl_include_file_single(const unsigned char *data, size_t len,
 						struct ucl_parser *parser, struct ucl_include_params *params)
 {
+	const char *prefix = params->prefix;
 	bool res;
 	struct ucl_chunk *chunk, *outer;
 	unsigned char *buf = NULL;
@@ -1392,22 +1393,22 @@ ucl_include_file_single(const unsigned char *data, size_t len,
 	prev_state = parser->state;
 	parser->state = UCL_STATE_INIT;
 
-	if (params->use_prefix && params->prefix == NULL) {
+	if (params->use_prefix && prefix == NULL) {
 		/* Auto generate a key name based on the included filename */
-		char *prefix = basename(realbuf);
-		params->prefix = prefix;
-		ext = strrchr(prefix, '.');
+		char *gen = basename(realbuf);
+		prefix = gen;
+		ext = strrchr(gen, '.');
 		if (ext != NULL && (strcmp(ext, ".conf") == 0 || strcmp(ext, ".ucl") == 0)) {
 			/* Strip off .conf or .ucl */
 			*ext = '\0';
 		}
 	}
-	if (params->prefix != NULL) {
+	if (prefix != NULL) {
 		/* This is a prefixed include */
 		container = parser->stack->obj->value.ov;
 
 		old_obj = __DECONST(ucl_object_t *, ucl_hash_search(container,
-															params->prefix, strlen(params->prefix)));
+															prefix, strlen(prefix)));
 
 		if (strcasecmp(params->target, "array") == 0) {
 			if (old_obj == NULL) {
@@ -1415,8 +1416,8 @@ ucl_include_file_single(const unsigned char *data, size_t len,
 				old_obj = ucl_object_new_full(UCL_ARRAY, params->priority);
 				nest_obj = ucl_object_new_full(UCL_OBJECT, params->priority);
 				if (old_obj != NULL) {
-					old_obj->key = params->prefix;
-					old_obj->keylen = strlen(params->prefix);
+					old_obj->key = prefix;
+					old_obj->keylen = strlen(prefix);
 				}
 
 				if (old_obj == NULL || nest_obj == NULL ||
@@ -1545,8 +1546,8 @@ ucl_include_file_single(const unsigned char *data, size_t len,
 				/* Create an object with key: prefix */
 				nest_obj = ucl_object_new_full(UCL_OBJECT, params->priority);
 				if (nest_obj != NULL) {
-					nest_obj->key = params->prefix;
-					nest_obj->keylen = strlen(params->prefix);
+					nest_obj->key = prefix;
+					nest_obj->keylen = strlen(prefix);
 				}
 
 				if (nest_obj == NULL || ucl_copy_key_trash(nest_obj) == NULL) {
@@ -1585,7 +1586,7 @@ ucl_include_file_single(const unsigned char *data, size_t len,
 					/* The key is not an object */
 					ucl_create_err(&parser->err,
 								   "Conflicting type for key: %s, asked %s, has %s",
-								   params->prefix, params->target,
+								   prefix, params->target,
 								   ucl_object_type_to_string(ucl_object_type(old_obj)));
 					if (buf) {
 						ucl_munmap(buf, buflen);
@@ -1636,7 +1637,7 @@ ucl_include_file_single(const unsigned char *data, size_t len,
 
 	if (res) {
 		/* Stop nesting the include, take 1 level off the stack */
-		if (params->prefix != NULL && nest_obj != NULL) {
+		if (prefix != NULL && nest_obj != NULL) {
 			ucl_parser_pop_container(parser, st);
 		}
 
