@@ -196,6 +196,17 @@ context("UCL manipulation", function()
     end))
   end)
 
+  test("Binary strings are converted to Lua strings", function()
+    -- {"a": "x\0yz", "b": ""} with `bin` values
+    local doc = '\130\161a\196\004x\0yz\161b\196\0'
+    local p = ucl.untrusted_parser()
+
+    assert_true(p:parse_text(doc, 'msgpack'))
+    local obj = p:get_object()
+    assert_equal('x\0yz', obj.a)
+    assert_equal('', obj.b)
+  end)
+
   test("Nested data is converted in both directions", function()
     for _, brackets in ipairs({ { '{"a":', '}' }, { '[', ']' } }) do
       local depth = 60
