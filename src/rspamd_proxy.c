@@ -2267,9 +2267,13 @@ proxy_shm_check_cb(struct upstream *up, unsigned int idx, void *ud)
 }
 
 /*
- * Whether any backend may open the request in shared memory by its name. A self
- * scan does not: it runs in this process. If an address changes afterwards, a
- * body without a name is sent inline
+ * Whether the default upstream or a mirror may open the request in shared memory
+ * by its name. A self scan does not: it runs in this process. An encrypted
+ * message never carries a shared body. Other upstreams are selected by the Host
+ * header only and are not checked: the stock `local` upstream stays in the
+ * configuration when another default one is added. If such an upstream is
+ * selected, or if an address changes afterwards, a body without a name is sent
+ * inline
  */
 static gboolean
 proxy_shared_body_needs_name(struct rspamd_proxy_session *session)
@@ -2277,24 +2281,18 @@ proxy_shared_body_needs_name(struct rspamd_proxy_session *session)
 	struct proxy_shm_check_cbdata cbd = {.session = session};
 	struct rspamd_http_upstream *backend;
 	struct rspamd_http_mirror *m;
-	GHashTableIter it;
-	gpointer k, v;
 	unsigned int i;
 
-	g_hash_table_iter_init(&it, session->ctx->upstreams);
+	backend = session->ctx->default_upstream;
 
-	while (g_hash_table_iter_next(&it, &k, &v)) {
-		backend = v;
-
-		if (!backend->self_scan && backend->u) {
-			cbd.local = backend->local;
-			rspamd_upstreams_foreach(backend->u, proxy_shm_check_cb, &cbd);
-		}
+	if (backend && !backend->self_scan && backend->u && !backend->key) {
+		cbd.local = backend->local;
+		rspamd_upstreams_foreach(backend->u, proxy_shm_check_cb, &cbd);
 	}
 
 	PTR_ARRAY_FOREACH(session->ctx->mirrors, i, m)
 	{
-		if (m->u) {
+		if (m->u && !m->key) {
 			cbd.local = m->local;
 			rspamd_upstreams_foreach(m->u, proxy_shm_check_cb, &cbd);
 		}

@@ -237,6 +237,22 @@ Body has a name in shared memory if an upstream may open it
   Length Should Be  ${segments}  1
   Should Start With  ${segments}[0]  /dev/shm/rhm.
 
+Body has no name in shared memory if the default upstream is remote
+  [Documentation]  A local upstream that is not the default one, as the stock
+  ...              `local` after another one is added, and an encrypted mirror
+  ...              are no reason to give a name to each body.
+  ${segments} =  Shared Body Mapping  ${PROXY_PROCESS}  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER_SLAVE}
+  Should Be Equal  ${segments}  ${{['/memfd:rhm']}}
+
+Body without a name is sent inline to a local upstream
+  [Documentation]  The Host header selects the local upstream, which may read
+  ...              shared memory, but the body has no name there.
+  Skip If  sys.platform == 'darwin'  no anonymous shared memory, bodies always have a name
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_CONTROLLER_SLAVE}
+  Scan File  ${MESSAGE}  Host=local  From=host@example.net  Rcpt=host-rcpt@example.net
+  Expect Symbol  SIMPLE_TEST
+  Expect Symbol With Exact Options  FILE_SHM_PROBE  none
+
 *** Keywords ***
 File Shm Proxy Setup
   # Run the upstream scanner & copy variables. It is deliberately permissive,
@@ -255,18 +271,22 @@ File Shm Proxy Setup
   Set Suite Variable  ${PROXY_PROCESS}  ${RSPAMD_PROCESS}
   Set Suite Variable  ${PROXY_TMPDIR}  ${RSPAMD_TMPDIR}
   # Rspamd Startup Check only pings the first proxy port
-  Wait Until Keyword Succeeds  30x  0.2s
-  ...  TCP Connect  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL_SLAVE}
+  FOR  ${port}  IN  ${RSPAMD_PORT_NORMAL_SLAVE}  ${RSPAMD_PORT_CONTROLLER_SLAVE}
+    Wait Until Keyword Succeeds  30x  0.2s
+    ...  TCP Connect  ${RSPAMD_LOCAL_ADDR}  ${port}
+  END
 
 File Shm Proxy Teardown
   # Restore variables & run normal teardown
   Set Suite Variable  ${RSPAMD_PROCESS}  ${PROXY_PROCESS}
   Set Suite Variable  ${RSPAMD_TMPDIR}  ${PROXY_TMPDIR}
   Rspamd Teardown
-  # The permissive proxy listens on a port that Wait For Rspamd Ports Released
-  # does not know about, and the next suite on this pabot worker rebinds it.
-  Run Keyword And Warn On Failure  Wait Until Keyword Succeeds  30x  0.2s
-  ...  Port Is Free  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL_SLAVE}
+  # The permissive proxies listen on ports that Wait For Rspamd Ports Released
+  # does not know about, and the next suite on this pabot worker rebinds them.
+  FOR  ${port}  IN  ${RSPAMD_PORT_NORMAL_SLAVE}  ${RSPAMD_PORT_CONTROLLER_SLAVE}
+    Run Keyword And Warn On Failure  Wait Until Keyword Succeeds  30x  0.2s
+    ...  Port Is Free  ${RSPAMD_LOCAL_ADDR}  ${port}
+  END
   # Do it again for the upstream scanner
   Set Suite Variable  ${RSPAMD_PROCESS}  ${SLAVE_PROCESS}
   Set Suite Variable  ${RSPAMD_TMPDIR}  ${SLAVE_TMPDIR}
