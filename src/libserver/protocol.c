@@ -2082,7 +2082,9 @@ rspamd_protocol_write_ucl(struct rspamd_task *task,
 
 			while ((cur = ucl_object_iterate(task->messages, &iter, true)) != NULL) {
 				if (cur->type == UCL_STRING) {
-					ucl_array_append(msg_object, ucl_object_ref(cur));
+					/* It can be one of several messages with the same key */
+					ucl_array_append(msg_object,
+									 ucl_object_fromstring(ucl_object_tostring(cur)));
 				}
 			}
 

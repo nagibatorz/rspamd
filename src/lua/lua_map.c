@@ -324,7 +324,8 @@ int lua_config_radix_from_config(lua_State *L)
 			map->type = RSPAMD_LUA_MAP_RADIX;
 
 			fake_obj = ucl_object_typed_new(UCL_OBJECT);
-			ucl_object_insert_key(fake_obj, ucl_object_ref(obj),
+			/* A copy, as the option keeps its own key in the config */
+			ucl_object_insert_key(fake_obj, ucl_object_copy(obj),
 								  "data", 0, false);
 			ucl_object_insert_key(fake_obj, ucl_object_fromstring("static"),
 								  "url", 0, false);
