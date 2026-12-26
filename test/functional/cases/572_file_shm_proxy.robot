@@ -235,6 +235,18 @@ Checkv3 body is shared by the upstreams with the same log tag type
   Expect Symbol  SIMPLE_TEST
   Wait Until Keyword Succeeds  10x  0.2s  Checkv3 Shared Segments Are  2  1
 
+Body has no name in shared memory if no upstream may open it
+  [Documentation]  This proxy sends all bodies inline, so nobody needs a name in
+  ...              /dev/shm: the space there is limited, and a name is left
+  ...              behind if the worker is killed.
+  ${segments} =  Shared Body Mapping  ${PROXY_PROCESS}  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_PROXY}
+  Should Be Equal  ${segments}  ${{['/memfd:rhm']}}
+
+Body has a name in shared memory if an upstream may open it
+  ${segments} =  Shared Body Mapping  ${PROXY_PROCESS}  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL_SLAVE}
+  Length Should Be  ${segments}  1
+  Should Start With  ${segments}[0]  /dev/shm/rhm.
+
 *** Keywords ***
 Checkv3 Shared Segments Are
   [Arguments]  @{expected}
