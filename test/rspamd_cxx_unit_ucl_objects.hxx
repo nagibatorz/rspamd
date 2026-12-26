@@ -92,6 +92,35 @@ TEST_SUITE("ucl objects")
 		CHECK(ucl_object_toint(ucl_array_tail(values)) == 2);
 	}
 
+	TEST_CASE("a copy has all values of a repeated key")
+	{
+		/* The config syntax makes a chain of them */
+		auto top = parse_ucl("obj { a = 1 }\nobj { a = 2 }\n"
+							 "arr = [1]\narr = [2, 3]\n"
+							 "num = 1\nnum = 2\n",
+							 UCL_PARSER_DEFAULT);
+		REQUIRE(top);
+		const std::string expected = R"({"obj":[{"a":1},{"a":2}],"arr":[[1],[2,3]],"num":[1,2]})";
+
+		const auto emit = [](const ucl_object_t *obj) {
+			std::unique_ptr<unsigned char, decltype(&free)>
+				out{ucl_object_emit(obj, UCL_EMIT_JSON_COMPACT), free};
+			return std::string{reinterpret_cast<const char *>(out.get())};
+		};
+		REQUIRE(emit(top.get()) == expected);
+
+		ucl_obj_ptr copy{ucl_object_copy(top.get())};
+		REQUIRE(copy);
+		/* A copy of the first value has the others as well */
+		ucl_obj_ptr values{ucl_object_copy(ucl_object_lookup(top.get(), "obj"))};
+		REQUIRE(values);
+		top.reset();
+
+		CHECK(emit(copy.get()) == expected);
+		REQUIRE(values->next != nullptr);
+		CHECK(ucl_object_toint(ucl_object_lookup(values->next, "a")) == 2);
+	}
+
 	TEST_CASE("an array of repeated keys does not need its first value")
 	{
 		auto top = parse_ucl(R"({"SYM": 1, "SYM": 2})", UCL_PARSER_SAFE_FLAGS);

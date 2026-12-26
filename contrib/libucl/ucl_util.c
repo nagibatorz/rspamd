@@ -4212,7 +4212,8 @@ ucl_object_copy_internal(const ucl_object_t *other, bool allow_array)
 				goto fail;
 			}
 		}
-		else if (allow_array && other->next != NULL) {
+
+		if (allow_array && other->next != NULL) {
 			LL_FOREACH(other->next, cur)
 			{
 				ucl_object_t *cp = ucl_object_copy_internal(cur, false);

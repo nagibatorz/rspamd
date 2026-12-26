@@ -94,3 +94,5 @@ CHECK REPEATED HEADERS FROM CONFIG
   ${single} =  Create List  zero  three  three
   Should Be Equal  ${headers}[X-Repeated]  ${repeated}
   Should Be Equal  ${headers}[X-Single]  ${single}
+  ${objects} =  Evaluate  [hdr['value'] for hdr in $headers['X-Object']]
+  Should Be Equal  ${objects}  ${repeated}
