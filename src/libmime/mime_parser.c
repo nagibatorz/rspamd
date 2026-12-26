@@ -25,8 +25,7 @@
 #include "contrib/uthash/utlist.h"
 #include "lua/lua_common.h"
 #include "lua/lua_classnames.h"
-#include <openssl/cms.h>
-#include <openssl/pkcs7.h>
+#include "smime.h"
 #include "rspamd_simdutf.h"
 #include "libserver/worker_activity.h"
 
@@ -115,6 +114,8 @@ static const unsigned int max_nested = 64;
 static const unsigned int max_key_usages = 10000;
 static const unsigned int max_mime_parts = 10000;
 static const unsigned int max_boundary_candidates = 100000;
+/* Parts parsed once more as other readers delimit them, per message */
+static const unsigned int max_extra_views = 16;
 
 #define msg_debug_mime(...) rspamd_conditional_debug_fast(NULL, task->from_addr,                                \
 														  rspamd_mime_log_id, "mime", task->task_pool->tag.uid, \
@@ -126,6 +127,8 @@ INIT_LOG_MODULE_PUBLIC(mime)
 #define RSPAMD_MIME_BOUNDARY_FLAG_CLOSED (1 << 0)
 /* The line ended with "--" when found; it stays set when CLOSED is cleared */
 #define RSPAMD_MIME_BOUNDARY_FLAG_FOUND_CLOSED (1 << 1)
+/* A delimiter of some multipart: what follows it has been parsed as a part */
+#define RSPAMD_MIME_BOUNDARY_FLAG_USED (1 << 2)
 #define RSPAMD_BOUNDARY_IS_CLOSED(b) ((b)->flags & RSPAMD_MIME_BOUNDARY_FLAG_CLOSED)
 
 struct rspamd_mime_boundary {
@@ -179,6 +182,8 @@ struct rspamd_mime_parser_runtime {
 	struct rspamd_task *task;
 	unsigned int nesting;
 	unsigned int boundary_candidates;
+	unsigned int extra_views; /* counted in the root, as candidates are */
+	gboolean extra_limit_reached;
 	gboolean boundary_limit_reached;
 	gboolean nesting_limit_reached;
 };
@@ -428,7 +433,19 @@ rspamd_mime_parse_cte(const char *in, gsize len)
 	uint64_t h;
 	enum rspamd_cte ret = RSPAMD_CTE_UNKNOWN;
 
+	const char *params = memchr(in, ';', len);
+
+	if (params != NULL) {
+		/* The mechanism has no parameters, but readers cut them off */
+		len = params - in;
+	}
+
 	in = rspamd_string_len_strip(in, &len, " \t;,.+-#!`~'");
+
+	if (len == 3 && memcmp(in, "uue", 3) == 0) {
+		return RSPAMD_CTE_UUE;
+	}
+
 	h = rspamd_cryptobox_fast_hash_specific(RSPAMD_CRYPTOBOX_XXHASH64,
 											in, len, 0xdeadbabe);
 
@@ -812,6 +829,14 @@ rspamd_mime_part_get_cte(struct rspamd_task *task, struct rspamd_mime_part *part
 			rspamd_str_lc(lc_buf, hlen);
 			cte = rspamd_mime_parse_cte(lc_buf, hlen);
 
+			if (cte == RSPAMD_CTE_UNKNOWN && cur->decoded != NULL &&
+				strstr(cur->value, "=?") != NULL) {
+				/* Some readers decode an encoded word here as well */
+				hlen = rspamd_mime_cte_strip_comments(cur->decoded, lc_buf, sizeof(lc_buf));
+				rspamd_str_lc(lc_buf, hlen);
+				cte = rspamd_mime_parse_cte(lc_buf, hlen);
+			}
+
 			if (cte != RSPAMD_CTE_UNKNOWN) {
 				part->cte = cte;
 				break;
@@ -1095,7 +1120,7 @@ rspamd_mime_parse_normal_part_impl(struct rspamd_task *task,
 										  (rspamd_mempool_destruct_t) rspamd_fstring_free, parsed);
 		}
 		else {
-			msg_err_task("invalid quoted-printable encoded part, assume 8bit");
+			msg_info_task("invalid quoted-printable encoded part, assume 8bit");
 			if (part->ct) {
 				part->ct->flags |= RSPAMD_CONTENT_TYPE_BROKEN;
 			}
@@ -1132,7 +1157,7 @@ rspamd_mime_parse_normal_part_impl(struct rspamd_task *task,
 			parsed->len = r;
 		}
 		else {
-			msg_err_task("invalid uuencoding in encoded part, assume 8bit");
+			msg_info_task("invalid uuencoding in encoded part, assume 8bit");
 			if (part->ct) {
 				part->ct->flags |= RSPAMD_CONTENT_TYPE_BROKEN;
 			}
@@ -1155,88 +1180,38 @@ rspamd_mime_parse_normal_part_impl(struct rspamd_task *task,
 	rspamd_mime_parser_calc_digest(part);
 
 	if (ct && (ct->flags & RSPAMD_CONTENT_TYPE_SMIME)) {
-		CMS_ContentInfo *cms;
-		const unsigned char *der_beg = part->parsed_data.begin;
-		cms = d2i_CMS_ContentInfo(NULL, &der_beg, part->parsed_data.len);
+		/* A copy: the parser keeps pointers to it */
+		gsize content_len = 0;
+		char *content = rspamd_smime_signed_content(task->task_pool,
+													part->parsed_data.begin,
+													part->parsed_data.len,
+													&content_len);
 
-		if (cms) {
-			const ASN1_OBJECT *asn_ct = CMS_get0_eContentType(cms);
-			int ct_nid = OBJ_obj2nid(asn_ct);
+		if (content) {
+			enum rspamd_mime_parse_error ret;
 
-			if (ct_nid == NID_pkcs7_data) {
-				BIO *bio = BIO_new_mem_buf(part->parsed_data.begin,
-										   part->parsed_data.len);
+			msg_debug_mime("found an additional part inside of "
+						   "smime structure of type %T/%T; length=%z",
+						   &ct->type, &ct->subtype, content_len);
 
-				PKCS7 *p7;
-				p7 = d2i_PKCS7_bio(bio, NULL);
-
-				if (p7) {
-					ct_nid = OBJ_obj2nid(p7->type);
-
-					if (ct_nid == NID_pkcs7_signed && p7->d.sign &&
-						p7->d.sign->contents &&
-						p7->d.sign->contents->type) {
-						PKCS7 *p7_signed_content = p7->d.sign->contents;
-
-						ct_nid = OBJ_obj2nid(p7_signed_content->type);
-
-						/* ASN1_STRING is opaque since OpenSSL 4.0, use accessors */
-						if (ct_nid == NID_pkcs7_data && p7_signed_content->d.data &&
-							ASN1_STRING_length(p7_signed_content->d.data) > 0 &&
-							ASN1_STRING_get0_data(p7_signed_content->d.data)) {
-							int ret;
-							int p7_data_len = ASN1_STRING_length(p7_signed_content->d.data);
-							const unsigned char *p7_data = ASN1_STRING_get0_data(p7_signed_content->d.data);
-
-							msg_debug_mime("found an additional part inside of "
-										   "smime structure of type %T/%T; length=%d",
-										   &ct->type, &ct->subtype, p7_data_len);
-							/*
-							 * Since ASN.1 structures are freed, we need to copy
-							 * the content
-							 */
-							char *cpy = rspamd_mempool_alloc(task->task_pool,
-															 p7_data_len);
-							memcpy(cpy, p7_data, p7_data_len);
-
-							/*
-							 * The copy is all that is needed now: do not keep the
-							 * decoded structures of every level of nested S/MIME
-							 * while the inner levels are parsed
-							 */
-							PKCS7_free(p7);
-							BIO_free(bio);
-							CMS_ContentInfo_free(cms);
-
-							/*
-							 * S/MIME re-enters the parser here without going through
-							 * the multipart/message nesting checks, so account for it
-							 * explicitly to bound recursion on deeply nested S/MIME.
-							 */
-							if (rspamd_mime_parser_too_deep(task, st)) {
-								return RSPAMD_MIME_PARSE_OK;
-							}
-
-							/*
-							 * Not a nested body for the leftovers of st: the
-							 * detached runtime has no leftovers pass of its own
-							 */
-							st->nesting++;
-							ret = rspamd_mime_parse_detached(task, st,
-															 cpy, p7_data_len, err);
-							st->nesting--;
-
-							return ret;
-						}
-					}
-
-					PKCS7_free(p7);
-				}
-
-				BIO_free(bio);
+			/*
+			 * S/MIME re-enters the parser here without going through
+			 * the multipart/message nesting checks, so account for it
+			 * explicitly to bound recursion on deeply nested S/MIME.
+			 */
+			if (rspamd_mime_parser_too_deep(task, st)) {
+				return RSPAMD_MIME_PARSE_OK;
 			}
 
-			CMS_ContentInfo_free(cms);
+			/*
+			 * Not a nested body for the leftovers of st: the
+			 * detached runtime has no leftovers pass of its own
+			 */
+			st->nesting++;
+			ret = rspamd_mime_parse_detached(task, st, content, content_len, err);
+			st->nesting--;
+
+			return ret;
 		}
 	}
 
@@ -1567,6 +1542,14 @@ struct rspamd_mime_multipart_cbdata {
 	const char *part_start;
 	rspamd_ftok_t *cur_boundary;
 	uint64_t bhash;
+	/* The declared boundary as it is written, NULL if it is guessed */
+	const char *exact_boundary;
+	gsize exact_blen;
+	/* The current part as a strict reader delimits it, see the strict view */
+	const char *strict_start;
+	gboolean strict_differs;
+	/* Readers that match the start of a line only have seen a close delimiter */
+	gboolean prefix_closed;
 	GError **err;
 };
 
@@ -1852,6 +1835,259 @@ rspamd_mime_parse_multipart_cb(struct rspamd_task *task,
 	return RSPAMD_MIME_PARSE_OK;
 }
 
+/*
+ * Readers do not agree on what a delimiter line is. This parser, like some
+ * mail clients, takes a bare CR as the line break before it and compares the
+ * boundary without case; others follow RFC 2046 to the letter (CRLF or LF,
+ * then the boundary byte for byte) and see no delimiter there.
+ */
+static gboolean
+rspamd_mime_boundary_is_strict(struct rspamd_mime_parser_runtime *st,
+							   struct rspamd_mime_multipart_cbdata *cb,
+							   const struct rspamd_mime_boundary *b)
+{
+	const char *p = st->start + b->boundary;
+
+	if (cb->exact_boundary == NULL) {
+		/* Nothing is declared, so there is nothing to be strict about */
+		return TRUE;
+	}
+
+	if (b->boundary > 0 && *(p - 1) != '\n') {
+		return FALSE;
+	}
+
+	/* The hash has matched, so the line is that long; do not rely on it */
+	if (b->boundary < 0 || (gsize) (st->end - p) < cb->exact_blen + 2) {
+		return FALSE;
+	}
+
+	return memcmp(p + 2, cb->exact_boundary, cb->exact_blen) == 0;
+}
+
+/*
+ * Marks a candidate as a delimiter that some multipart has used. A runtime of
+ * an embedded message has copies of the candidates of the runtime that
+ * contains its buffer: the same lines are marked there as well.
+ */
+static void
+rspamd_mime_boundary_mark_used(struct rspamd_mime_parser_runtime *st,
+							   struct rspamd_mime_boundary *b)
+{
+	goffset off = b->boundary;
+
+	b->flags |= RSPAMD_MIME_BOUNDARY_FLAG_USED;
+
+	while (st->parent != NULL && st->parent->boundaries != NULL) {
+		struct rspamd_mime_parser_runtime *parent = st->parent;
+		unsigned int left = 0, right = parent->boundaries->len;
+
+		off += st->start - parent->start;
+
+		while (left < right) {
+			unsigned int mid = left + (right - left) / 2;
+
+			if (g_array_index(parent->boundaries, struct rspamd_mime_boundary, mid).boundary < off) {
+				left = mid + 1;
+			}
+			else {
+				right = mid;
+			}
+		}
+
+		if (left < parent->boundaries->len) {
+			struct rspamd_mime_boundary *pb = &g_array_index(parent->boundaries,
+															 struct rspamd_mime_boundary, left);
+
+			if (pb->boundary == off) {
+				pb->flags |= RSPAMD_MIME_BOUNDARY_FLAG_USED;
+			}
+		}
+
+		st = parent;
+	}
+}
+
+/*
+ * Parses [start, end) as one more child of the multipart: the reading of some
+ * mail clients, which differs from the one that has been parsed. The number
+ * of such readings is limited for a message, as each one parses its content
+ * once more.
+ */
+static enum rspamd_mime_parse_error
+rspamd_mime_multipart_extra_view(struct rspamd_task *task,
+								 struct rspamd_mime_parser_runtime *st,
+								 struct rspamd_mime_multipart_cbdata *cb,
+								 const char *start, const char *end)
+{
+	enum rspamd_mime_parse_error ret;
+	struct rspamd_mime_parser_runtime *root = st->root;
+	const char *saved_pos;
+
+	if (end <= start) {
+		return RSPAMD_MIME_PARSE_OK;
+	}
+
+	if (root->extra_views >= max_extra_views) {
+		if (!root->extra_limit_reached) {
+			msg_warn_task("limit of %ud MIME parts with ambiguous delimiters "
+						  "is reached; the remaining ones are read in one way",
+						  max_extra_views);
+			root->extra_limit_reached = TRUE;
+			task->flags |= RSPAMD_TASK_FLAG_BROKEN_HEADERS;
+		}
+
+		return RSPAMD_MIME_PARSE_OK;
+	}
+
+	root->extra_views++;
+	msg_debug_mime("parse %uz bytes once more, as other readers delimit them",
+				   (gsize) (end - start));
+
+	/* The parts parsed before have set the position; a nested multipart moves it */
+	saved_pos = st->pos;
+	ret = rspamd_mime_process_multipart_node(task, st, cb->multipart,
+											 start, end, TRUE, cb->err);
+	st->pos = saved_pos;
+
+	if (ret == RSPAMD_MIME_PARSE_NO_PART) {
+		ret = RSPAMD_MIME_PARSE_OK;
+	}
+
+	return ret;
+}
+
+/* The line break before a delimiter is a part of the delimiter */
+static const char *
+rspamd_mime_trim_delimiter_eol(const char *start, const char *end)
+{
+	if (end > start && *(end - 1) == '\n') {
+		end--;
+	}
+	if (end > start && *(end - 1) == '\r') {
+		end--;
+	}
+
+	return end;
+}
+
+/*
+ * A part with a delimiter that only lenient readers accept has been split at
+ * it. Strict readers show (and decode) it whole, so it is parsed whole as
+ * well, or what they give to a user is never scanned as it is.
+ */
+static enum rspamd_mime_parse_error
+rspamd_mime_multipart_strict_view(struct rspamd_task *task,
+								  struct rspamd_mime_parser_runtime *st,
+								  struct rspamd_mime_multipart_cbdata *cb,
+								  const char *end, gboolean trim_eol)
+{
+	const char *start = cb->strict_start;
+	gboolean differs = cb->strict_differs;
+
+	cb->strict_start = NULL;
+	cb->strict_differs = FALSE;
+
+	if (start == NULL || !differs) {
+		return RSPAMD_MIME_PARSE_OK;
+	}
+
+	if (trim_eol) {
+		end = rspamd_mime_trim_delimiter_eol(start, end);
+	}
+
+	return rspamd_mime_multipart_extra_view(task, st, cb, start, end);
+}
+
+/*
+ * RFC 2046, 5.1.1: a delimiter line only has to begin with the boundary, and
+ * some readers (IMAP servers that give the structure of a message to mail
+ * clients among them) take `--boundaryANYTHING' as a delimiter. Others, as
+ * this parser, want the whole line to match. The candidates [from, to) lie
+ * between two delimiters that all readers accept, in the part
+ * [seg_start, seg_end), or in the preamble if seg_start is NULL. The pieces
+ * that the ones beginning with the boundary cut it into are parsed as well.
+ * A line that is a delimiter of a nested multipart does not count: what
+ * follows it has been parsed as a part, and such boundaries are legitimate.
+ * `--boundary--ANYTHING' ends the multipart for these readers: they show
+ * nothing of what follows it.
+ */
+static enum rspamd_mime_parse_error
+rspamd_mime_multipart_prefix_view(struct rspamd_task *task,
+								  struct rspamd_mime_parser_runtime *st,
+								  struct rspamd_mime_multipart_cbdata *cb,
+								  unsigned int from, unsigned int to,
+								  const char *seg_start, const char *seg_end,
+								  gboolean trim_eol)
+{
+	enum rspamd_mime_parse_error ret;
+	const char *piece_start = seg_start;
+	gboolean found = FALSE;
+
+	if (cb->exact_boundary == NULL || cb->prefix_closed) {
+		return RSPAMD_MIME_PARSE_OK;
+	}
+
+	for (unsigned int k = from; k < to && k < st->boundaries->len; k++) {
+		/* Parsing a piece may not add candidates, but does not have to keep them */
+		const struct rspamd_mime_boundary *cur = &g_array_index(st->boundaries,
+																struct rspamd_mime_boundary, k);
+		const char *p = st->start + cur->boundary;
+
+		if (p >= seg_end) {
+			break;
+		}
+
+		if ((cur->flags & RSPAMD_MIME_BOUNDARY_FLAG_USED) ||
+			(gsize) (seg_end - p) < cb->exact_blen + 2 ||
+			(seg_start != NULL && p < seg_start) ||
+			memcmp(p + 2, cb->exact_boundary, cb->exact_blen) != 0) {
+			continue;
+		}
+
+		if (piece_start != NULL && piece_start < p) {
+			ret = rspamd_mime_multipart_extra_view(task, st, cb, piece_start,
+												   rspamd_mime_trim_delimiter_eol(piece_start, p));
+
+			if (ret != RSPAMD_MIME_PARSE_OK) {
+				return ret;
+			}
+		}
+
+		found = TRUE;
+		p += cb->exact_blen + 2;
+
+		if (seg_end - p >= 2 && p[0] == '-' && p[1] == '-') {
+			cb->prefix_closed = TRUE;
+
+			return RSPAMD_MIME_PARSE_OK;
+		}
+
+		/* The next piece starts after this line, whatever else is on it */
+		while (p < seg_end && *p != '\r' && *p != '\n') {
+			p++;
+		}
+		if (p < seg_end && *p == '\r') {
+			p++;
+		}
+		if (p < seg_end && *p == '\n') {
+			p++;
+		}
+
+		piece_start = p;
+	}
+
+	if (!found || piece_start >= seg_end) {
+		return RSPAMD_MIME_PARSE_OK;
+	}
+
+	if (trim_eol) {
+		seg_end = rspamd_mime_trim_delimiter_eol(piece_start, seg_end);
+	}
+
+	return rspamd_mime_multipart_extra_view(task, st, cb, piece_start, seg_end);
+}
+
 static int
 rspamd_mime_boundary_ref_cmp(const void *a, const void *b)
 {
@@ -1996,10 +2232,12 @@ rspamd_multipart_boundaries_filter(struct rspamd_task *task,
 {
 	struct rspamd_mime_boundary *cur;
 	goffset last_offset;
-	unsigned int i, sel, left, right;
+	unsigned int i, sel, left, right, scan_idx;
 	enum rspamd_mime_parse_error ret;
 	bool enforce_closing = false;
 	goffset part_offset;
+	/* The part between two delimiters that match as whole lines */
+	const char *prefix_start = NULL;
 
 	part_offset = multipart->raw_data.begin - st->start;
 	last_offset = part_offset +
@@ -2021,6 +2259,7 @@ rspamd_multipart_boundaries_filter(struct rspamd_task *task,
 	}
 
 	sel = st->boundaries->len;
+	scan_idx = left;
 	/* Find the first boundary suitable for this part. */
 	for (i = left; i < st->boundaries->len; i++) {
 		cur = &g_array_index(st->boundaries, struct rspamd_mime_boundary, i);
@@ -2099,6 +2338,32 @@ rspamd_multipart_boundaries_filter(struct rspamd_task *task,
 				cur->hash = cur->closed_hash;
 			}
 
+			if (rspamd_mime_boundary_is_strict(st, cb, cur)) {
+				/* Every reader ends a part here */
+				if ((ret = rspamd_mime_multipart_strict_view(task, st, cb,
+															 st->start + cur->boundary, TRUE)) != RSPAMD_MIME_PARSE_OK) {
+					return ret;
+				}
+
+				if (!RSPAMD_BOUNDARY_IS_CLOSED(cur)) {
+					cb->strict_start = st->start + cur->start;
+				}
+			}
+			else if (cb->strict_start) {
+				cb->strict_differs = TRUE;
+			}
+
+			/* Now the lines between this delimiter and the previous one */
+			rspamd_mime_boundary_mark_used(st, cur);
+
+			if ((ret = rspamd_mime_multipart_prefix_view(task, st, cb, scan_idx, i,
+														 prefix_start, st->start + cur->boundary, TRUE)) != RSPAMD_MIME_PARSE_OK) {
+				return ret;
+			}
+
+			scan_idx = i + 1;
+			prefix_start = RSPAMD_BOUNDARY_IS_CLOSED(cur) ? NULL : st->start + cur->start;
+
 			if (RSPAMD_BOUNDARY_IS_CLOSED(cur)) {
 				/* We also might check the next boundary... */
 				if (i < st->boundaries->len - 1) {
@@ -2130,6 +2395,16 @@ rspamd_multipart_boundaries_filter(struct rspamd_task *task,
 
 		if ((ret = rspamd_mime_parse_multipart_cb(task, multipart, st,
 												  cb, &fb)) != RSPAMD_MIME_PARSE_OK) {
+			return ret;
+		}
+
+		if ((ret = rspamd_mime_multipart_strict_view(task, st, cb,
+													 st->start + last_offset, FALSE)) != RSPAMD_MIME_PARSE_OK) {
+			return ret;
+		}
+
+		if ((ret = rspamd_mime_multipart_prefix_view(task, st, cb, scan_idx, i,
+													 prefix_start, st->start + last_offset, FALSE)) != RSPAMD_MIME_PARSE_OK) {
 			return ret;
 		}
 	}
@@ -2166,6 +2441,11 @@ rspamd_mime_parse_multipart_part(struct rspamd_task *task,
 	cbdata.st = st;
 	cbdata.part_start = NULL;
 	cbdata.err = err;
+	cbdata.exact_boundary = NULL;
+	cbdata.exact_blen = 0;
+	cbdata.strict_start = NULL;
+	cbdata.strict_differs = FALSE;
+	cbdata.prefix_closed = FALSE;
 
 	if (part->ct->boundary.len > 0) {
 		gsize blen = part->ct->boundary.len;
@@ -2177,6 +2457,12 @@ rspamd_mime_parse_multipart_part(struct rspamd_task *task,
 		while (blen > 1 && (cbdata.cur_boundary->begin[blen - 1] == ' ' ||
 							cbdata.cur_boundary->begin[blen - 1] == '\t')) {
 			blen--;
+		}
+
+		/* The same bytes before they are lowercased */
+		if (part->ct->orig_boundary.len >= blen) {
+			cbdata.exact_boundary = part->ct->orig_boundary.begin;
+			cbdata.exact_blen = blen;
 		}
 
 		rspamd_cryptobox_siphash((unsigned char *) &cbdata.bhash,

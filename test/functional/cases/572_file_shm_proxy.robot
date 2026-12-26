@@ -182,18 +182,30 @@ Encoded delimiters in a query value cannot smuggle a privileged argument
   Expect Symbol  SIMPLE_TEST
   Expect Symbol With Exact Options  FILE_SHM_PROBE  none
 
-Permissive proxy keeps the arguments next to a File query argument
-  [Documentation]  Taking File out of the URL must not damage the delimiter
-  ...              in front of the next argument, or the upstream loses it.
+Permissive proxy refuses the File query argument as well
+  [Documentation]  A query string is all that a forged or redirected GET can
+  ...              carry, so a privileged message source is only ever taken
+  ...              from a real request header, even where they are allowed.
   ${data} =  Get Binary File  ${MESSAGE}
   ${headers} =  Create Dictionary  Queue-Id=${TEST NAME}
   ...  Rcpt=qfilekeep-rcpt@example.net
   @{result} =  HTTP Status And Reason  POST  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL_SLAVE}
   ...  /checkv2?File=${BENIGN_FILE}&From=qfilekeep@example.net  ${data}  ${headers}
-  Should Be Equal As Integers  ${result}[0]  200
-  ${json} =  Evaluate  __import__('json').loads($result[2])
-  Set Test Variable  ${SCAN_RESULT}  ${json}
-  Expect Symbol With Exact Options  REQUEST_ARG_PROBE  From=qfilekeep@example.net
+  Should Be Equal As Integers  ${result}[0]  400
+  Should Contain  ${result}[1]  ${DENIED}
+  @{result} =  HTTP Status And Reason  POST  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL_SLAVE}
+  ...  /checkv2?Path=${BENIGN_FILE}  ${data}  ${headers}
+  Should Be Equal As Integers  ${result}[0]  400
+  Should Contain  ${result}[1]  ${DENIED}
+
+Permissive proxy hands a File header over to the upstream
+  [Documentation]  The header form keeps working: the proxy maps the file and
+  ...              the upstream scans what is in it.
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_NORMAL_SLAVE}
+  Scan File  /dev/null  File=${BENIGN_FILE}
+  ...  From=hfilekeep@example.net  Rcpt=hfilekeep-rcpt@example.net
+  Expect Symbol  SIMPLE_TEST
+  Expect URL  file-by-reference.example.net
 
 Client Shm headers cannot override a permissive proxy's own triplet
   [Documentation]  The other proxy worker does forward through shared memory,
@@ -213,7 +225,53 @@ Client Shm headers cannot override a permissive proxy's own triplet
   Should Not Contain  ${seen}  Shm-Offset=4096
   Should Not Contain  ${seen}  Shm-Length=16
 
+Checkv3 body is shared by the upstreams with the same log tag type
+  [Documentation]  The proxy puts the log tag into the metadata of a v3 request,
+  ...              so it has to build a new body. The master and one mirror have
+  ...              the same log_tag_type and must get the same shared segment,
+  ...              the mirror with no log tag gets the one of the client.
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_NORMAL_SLAVE}
+  Scan File V3  ${MESSAGE}
+  Expect Symbol  SIMPLE_TEST
+  Wait Until Keyword Succeeds  10x  0.2s  Checkv3 Shared Segments Are  2  1
+
+Body has no name in shared memory if no upstream may open it
+  [Documentation]  This proxy sends all bodies inline, so nobody needs a name in
+  ...              /dev/shm: the space there is limited, and a name is left
+  ...              behind if the worker is killed.
+  ${segments} =  Shared Body Mapping  ${PROXY_PROCESS}  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_PROXY}
+  Should Be Equal  ${segments}  ${{['/memfd:rhm']}}
+
+Body has a name in shared memory if an upstream may open it
+  ${segments} =  Shared Body Mapping  ${PROXY_PROCESS}  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL_SLAVE}
+  Length Should Be  ${segments}  1
+  Should Start With  ${segments}[0]  /dev/shm/rhm.
+
+Body has no name in shared memory if the default upstream is remote
+  [Documentation]  A local upstream that is not the default one, as the stock
+  ...              `local` after another one is added, and an encrypted mirror
+  ...              are no reason to give a name to each body.
+  ${segments} =  Shared Body Mapping  ${PROXY_PROCESS}  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER_SLAVE}
+  Should Be Equal  ${segments}  ${{['/memfd:rhm']}}
+
+Body without a name is sent inline to a local upstream
+  [Documentation]  The Host header selects the local upstream, which may read
+  ...              shared memory, but the body has no name there.
+  Skip If  sys.platform == 'darwin'  no anonymous shared memory, bodies always have a name
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_CONTROLLER_SLAVE}
+  Scan File  ${MESSAGE}  Host=local  From=host@example.net  Rcpt=host-rcpt@example.net
+  Expect Symbol  SIMPLE_TEST
+  Expect Symbol With Exact Options  FILE_SHM_PROBE  none
+
 *** Keywords ***
+Checkv3 Shared Segments Are
+  [Arguments]  @{expected}
+  ${log} =  Get File  ${SLAVE_TMPDIR}/rspamd.log
+  ${uses} =  Evaluate
+  ...  sorted(__import__('collections').Counter(re.findall(r'loaded body from shm (\\S+)', $log)).values(), reverse=True)  modules=re
+  ${expected} =  Evaluate  [int(x) for x in $expected]
+  Should Be Equal  ${uses}  ${expected}
+
 File Shm Proxy Setup
   # Run the upstream scanner & copy variables. It is deliberately permissive,
   # so a smuggled File/Shm control would really be honoured there.
@@ -231,18 +289,22 @@ File Shm Proxy Setup
   Set Suite Variable  ${PROXY_PROCESS}  ${RSPAMD_PROCESS}
   Set Suite Variable  ${PROXY_TMPDIR}  ${RSPAMD_TMPDIR}
   # Rspamd Startup Check only pings the first proxy port
-  Wait Until Keyword Succeeds  30x  0.2s
-  ...  TCP Connect  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL_SLAVE}
+  FOR  ${port}  IN  ${RSPAMD_PORT_NORMAL_SLAVE}  ${RSPAMD_PORT_CONTROLLER_SLAVE}
+    Wait Until Keyword Succeeds  30x  0.2s
+    ...  TCP Connect  ${RSPAMD_LOCAL_ADDR}  ${port}
+  END
 
 File Shm Proxy Teardown
   # Restore variables & run normal teardown
   Set Suite Variable  ${RSPAMD_PROCESS}  ${PROXY_PROCESS}
   Set Suite Variable  ${RSPAMD_TMPDIR}  ${PROXY_TMPDIR}
   Rspamd Teardown
-  # The permissive proxy listens on a port that Wait For Rspamd Ports Released
-  # does not know about, and the next suite on this pabot worker rebinds it.
-  Run Keyword And Warn On Failure  Wait Until Keyword Succeeds  30x  0.2s
-  ...  Port Is Free  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL_SLAVE}
+  # The permissive proxies listen on ports that Wait For Rspamd Ports Released
+  # does not know about, and the next suite on this pabot worker rebinds them.
+  FOR  ${port}  IN  ${RSPAMD_PORT_NORMAL_SLAVE}  ${RSPAMD_PORT_CONTROLLER_SLAVE}
+    Run Keyword And Warn On Failure  Wait Until Keyword Succeeds  30x  0.2s
+    ...  Port Is Free  ${RSPAMD_LOCAL_ADDR}  ${port}
+  END
   # Do it again for the upstream scanner
   Set Suite Variable  ${RSPAMD_PROCESS}  ${SLAVE_PROCESS}
   Set Suite Variable  ${RSPAMD_TMPDIR}  ${SLAVE_TMPDIR}

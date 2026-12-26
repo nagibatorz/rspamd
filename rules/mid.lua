@@ -14,7 +14,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ]]--
+local rspamd_text = require "rspamd_text"
 local rspamd_util = require "rspamd_util"
+
 local function mid_check_func(task)
   local mid = task:get_header('Message-ID')
   if not mid then
@@ -25,7 +27,9 @@ local function mid_check_func(task)
     task:insert_result('MID_BARE_IP', 1.0)
   end
   -- Check for non-FQDN RHS
-  if mid:find("@[^%.]+>?$") then
+  -- An '@' with no dot after it; matching stops at the next '@' so that a
+  -- run of them is scanned once
+  if mid:find("@[^%.@]*[^%.]$") then
     task:insert_result('MID_RHS_NOT_FQDN', 1.0)
   end
   -- Check for missing <>'s
@@ -36,12 +40,15 @@ local function mid_check_func(task)
   if mid:find("@%[%d+%.%d+%.%d+%.%d+%]") then
     task:insert_result('MID_RHS_IP_LITERAL', 1.0)
   end
+  -- The search in rspamd_text reads the Message-ID once, whatever the length
+  -- of the address is
+  local lower_mid = rspamd_text.fromstring(mid:lower())
   -- Check From address attributes against MID
   local from = task:get_from(2)
   local fd
   if (from and from[1] and from[1].domain and from[1].domain ~= '') then
     fd = from[1].domain:lower()
-    local _, _, md = mid:find("@([^>]+)>?$")
+    local _, _, md = mid:find("@([^>@]+)>?$")
     -- See if all or part of the From address
     -- can be found in the Message-ID
     -- extract tld
@@ -51,7 +58,7 @@ local function mid_check_func(task)
       fdtld = rspamd_util.get_tld(fd)
       mdtld = rspamd_util.get_tld(md)
     end
-    if (mid:lower():find(from[1].addr:lower(), 1, true)) then
+    if lower_mid:find(from[1].addr:lower()) then
       task:insert_result('MID_CONTAINS_FROM', 1.0)
     elseif (md and fd == md:lower()) then
       task:insert_result('MID_RHS_MATCH_FROM', 1.0)
@@ -63,12 +70,12 @@ local function mid_check_func(task)
   local to = task:get_recipients(2)
   if (to and to[1] and to[1].domain and to[1].domain ~= '') then
     local td = to[1].domain:lower()
-    local _, _, md = mid:find("@([^>]+)>?$")
+    local _, _, md = mid:find("@([^>@]+)>?$")
     -- Skip if from domain == to domain
     if ((fd and fd ~= td) or not fd) then
       -- See if all or part of the To address
       -- can be found in the Message-ID
-      if (mid:lower():find(to[1].addr:lower(), 1, true)) then
+      if lower_mid:find(to[1].addr:lower()) then
         task:insert_result('MID_CONTAINS_TO', 1.0)
       elseif (md and td == md:lower()) then
         task:insert_result('MID_RHS_MATCH_TO', 1.0)

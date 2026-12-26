@@ -130,6 +130,8 @@ struct rspamd_mime_part {
 #define RSPAMD_MIME_TEXT_PART_FLAG_WORDS_TRUNCATED (1 << 7)
 /* Words of the part were left out by the decay that applies to long texts */
 #define RSPAMD_MIME_TEXT_PART_FLAG_WORDS_SAMPLED (1 << 8)
+/* The charset of the part is a guess from its data, not what it declares */
+#define RSPAMD_MIME_TEXT_PART_FLAG_CHARSET_GUESSED (1 << 9)
 
 #define IS_TEXT_PART_EMPTY(part) ((part)->flags & RSPAMD_MIME_TEXT_PART_FLAG_EMPTY)
 #define IS_TEXT_PART_UTF(part) ((part)->flags & RSPAMD_MIME_TEXT_PART_FLAG_UTF)
@@ -208,6 +210,8 @@ struct rspamd_message {
 	gboolean headers_limit_reached;
 	unsigned int narchive_files; /**< total archive file metadata entries */
 	gboolean archive_files_limit_reached;
+	gsize narchive_headers; /**< bytes of 7z headers that were read, see max_archive_headers */
+	gboolean archive_headers_limit_reached;
 	unsigned int ntext_newlines; /**< total tracked text newline positions */
 	gboolean text_newlines_limit_reached;
 	struct rspamd_tokenize_budget words_budget; /**< message wide words budget */

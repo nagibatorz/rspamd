@@ -22,6 +22,8 @@
 #define DOCTEST_CONFIG_IMPLEMENTATION_IN_DLL
 #include "doctest/doctest.h"
 
+#include <sys/mman.h>
+#include <unistd.h>
 #include <vector>
 #include <utility>
 #include <string>
@@ -75,6 +77,74 @@ TEST_SUITE("rspamd_maps")
 				g_free(out);
 			}
 		}
+	}
+
+	TEST_CASE("credentials in a map uri are left out of the names used for logging")
+	{
+		const std::string uri = "http://user:pass@example.com:8080/list?q#f",
+						  uri_log = "http://***@example.com:8080/list?q#f";
+		auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+		void *data = nullptr;
+
+		auto check_backend = [&](struct rspamd_map *map) {
+			REQUIRE(map->backends->len == 1);
+			auto *bk = (struct rspamd_map_backend *) g_ptr_array_index(map->backends, 0);
+
+			/* It is a key in the configuration and what the request is made of */
+			CHECK(std::string{bk->uri} == uri);
+			CHECK(std::string{bk->uri_log} == uri_log);
+			REQUIRE(bk->protocol == MAP_PROTO_HTTP);
+			CHECK(std::string{bk->data.hd->userinfo} == "Basic dXNlcjpwYXNz");
+			CHECK(std::string{bk->data.hd->host} == "example.com");
+			CHECK(int(bk->data.hd->port) == 8080);
+			CHECK(std::string{bk->data.hd->path} == "/list");
+			CHECK(std::string{bk->data.hd->rest} == "?q#f");
+		};
+
+		SUBCASE("a plain uri")
+		{
+			auto *map = rspamd_map_add(cfg, uri.c_str(), "test", nullptr, nullptr,
+									   nullptr, &data, nullptr, 0);
+			REQUIRE(map != nullptr);
+			CHECK(std::string{map->name} == uri);
+			CHECK(std::string{map->name_log} == uri_log);
+			check_backend(map);
+		}
+
+		SUBCASE("a list of uris")
+		{
+			auto *obj = ucl_object_typed_new(UCL_ARRAY);
+			ucl_array_append(obj, ucl_object_fromstring(uri.c_str()));
+			auto *map = rspamd_map_add_from_ucl(cfg, obj, "test", nullptr, nullptr,
+												nullptr, &data, nullptr, 0);
+			ucl_object_unref(obj);
+			REQUIRE(map != nullptr);
+			CHECK(std::string{map->name} == uri);
+			CHECK(std::string{map->name_log} == uri_log);
+			check_backend(map);
+		}
+
+		SUBCASE("an object with a name")
+		{
+			auto *obj = ucl_object_typed_new(UCL_OBJECT);
+			ucl_object_insert_key(obj, ucl_object_fromstring(uri.c_str()), "url", 0, false);
+			ucl_object_insert_key(obj, ucl_object_fromstring("my map"), "name", 0, false);
+			auto *map = rspamd_map_add_from_ucl(cfg, obj, "test", nullptr, nullptr,
+												nullptr, &data, nullptr, 0);
+			ucl_object_unref(obj);
+			REQUIRE(map != nullptr);
+			CHECK(std::string{map->name} == "my map");
+			CHECK(std::string{map->name_log} == "my map");
+			check_backend(map);
+		}
+
+		SUBCASE("an unknown protocol")
+		{
+			CHECK(rspamd_map_add(cfg, "ftp://user:pass@example.com/", "test", nullptr,
+								 nullptr, nullptr, &data, nullptr, 0) == nullptr);
+		}
+
+		rspamd_config_free(cfg);
 	}
 
 	TEST_CASE("regexp map skips an invalid regexp given twice")
@@ -535,6 +605,267 @@ TEST_SUITE("rspamd_maps")
 		}
 		g_ptr_array_free(map.backends, TRUE);
 		ev_loop_destroy(map.event_loop);
+	}
+
+	/* Every insertion in order, so a repeated one is visible as well */
+	using kv_entries = std::vector<std::string>;
+
+	static void insert_kv_entry(gpointer st, gconstpointer key, gconstpointer value)
+	{
+		static_cast<kv_entries *>(st)->push_back(std::string{(const char *) key} + " => " +
+												 (const char *) value);
+	}
+
+	/* Feeds pieces of a map the way the reader of map files does it */
+	static auto parse_kv_pieces(const std::string &text, const std::vector<std::size_t> &borders) -> kv_entries
+	{
+		kv_entries res;
+		struct rspamd_map map{};
+		map.name = (char *) "test";
+		rspamd_strlcpy(map.tag, "test", sizeof(map.tag));
+
+		struct map_cb_data cbd{};
+		cbd.map = &map;
+		cbd.cur_data = &res;
+
+		std::vector<char> buf;
+		std::size_t start = 0;
+
+		for (std::size_t i = 0; i <= borders.size(); i++) {
+			const bool final = i == borders.size();
+			const auto end = final ? text.size() : borders[i];
+
+			/* A new vector has no spare space, so ASan sees a read past the piece */
+			std::vector<char> piece{buf};
+			piece.insert(piece.end(), text.begin() + start, text.begin() + end);
+			piece.shrink_to_fit();
+			start = end;
+
+			auto *piece_end = piece.data() + piece.size();
+			auto *rest = rspamd_parse_kv_list(piece.data(), (int) piece.size(), &cbd,
+											  insert_kv_entry, "default", final);
+			const bool inside = rest >= piece.data() && rest <= piece_end;
+			REQUIRE(inside);
+			buf.assign(rest, piece_end);
+		}
+
+		return res;
+	}
+
+	TEST_CASE("key/value map does not depend on how its data is split")
+	{
+		const std::string text =
+			"# comment\n"
+			"plain\n"
+			"  indented  \n"
+			"key value\n"
+			"tab\tvalue with spaces   # comment\n"
+			"\"quoted key\" quoted value\r\n"
+			"\"esc \\\" quote\" v\n"
+			"\"\" empty key\n"
+			"/re[0-9]\\/x/i 5\n"
+			"/slash only/\n"
+			"escaped\\#hash v3\n"
+			"\n \t\n\r\n"
+			"glued#comment\n"
+			"10.0.0.0/8 net\n"
+			"last entry";
+		const kv_entries expected{
+			"plain => default",
+			"indented => default",
+			"key => value",
+			"tab => value with spaces",
+			"quoted key => quoted value",
+			"esc \\\" quote => v",
+			" => empty key",
+			"/re[0-9]\\/x/i => 5",
+			"/slash only/ => default",
+			"escaped\\#hash => v3",
+			"glued => default",
+			"10.0.0.0/8 => net",
+			"last => entry",
+		};
+
+		REQUIRE(parse_kv_pieces(text, {}) == expected);
+
+		SUBCASE("two pieces")
+		{
+			for (std::size_t i = 0; i <= text.size(); i++) {
+				CAPTURE(i);
+				CHECK(parse_kv_pieces(text, {i}) == expected);
+			}
+		}
+
+		SUBCASE("pieces of the same size")
+		{
+			for (std::size_t size = 1; size < text.size(); size++) {
+				CAPTURE(size);
+				std::vector<std::size_t> borders;
+				for (auto i = size; i < text.size(); i += size) {
+					borders.push_back(i);
+				}
+				CHECK(parse_kv_pieces(text, borders) == expected);
+			}
+		}
+	}
+
+	TEST_CASE("key/value map does not need a newline after its last line")
+	{
+		const std::vector<std::pair<std::string, std::string>> cases{
+			{"key", "key => default"},
+			{"key ", "key => default"},
+			{"key \t ", "key => default"},
+			{"key value", "key => value"},
+			{"key value ", "key => value"},
+			{"\"quoted key\"", "quoted key => default"},
+			{"\"quoted key\" ", "quoted key => default"},
+			{"\"quoted key\" value", "quoted key => value"},
+			{"\"\"", " => default"},
+			{"/re/", "/re/ => default"},
+			{"/re/i", "/re/i => default"},
+			{"/re/ ", "/re/ => default"},
+			{"/re/ 5", "/re/ => 5"},
+			/* Not closed */
+			{"\"key", "key => default"},
+			{"\"key\\", "key\\ => default"},
+			{"/re", "/re => default"},
+			{"/re\\", "/re\\ => default"},
+		};
+
+		for (const auto &c: cases) {
+			const auto &line = c.first;
+			CAPTURE(line);
+			const kv_entries expected{"first => 1", c.second};
+			CHECK(parse_kv_pieces("first 1\n" + line + "\n", {}) == expected);
+			CHECK(parse_kv_pieces("first 1\n" + line, {}) == expected);
+		}
+	}
+
+	TEST_CASE("key/value map is not read past its end")
+	{
+		const auto page_size = (std::size_t) sysconf(_SC_PAGESIZE);
+		auto *pages = (char *) mmap(nullptr, page_size * 2, PROT_READ | PROT_WRITE,
+									MAP_PRIVATE | MAP_ANON, -1, 0);
+		REQUIRE((void *) pages != MAP_FAILED);
+		REQUIRE(mprotect(pages + page_size, page_size, PROT_NONE) == 0);
+
+		const std::vector<std::pair<std::string, std::string>> cases{
+			{"\"\n", " => default"},
+			{"\"  ", " => default"},
+			{"key \f", "key => "},
+			{"key ", "key => default"},
+			{"key", "key => default"},
+			{"\"key\"", "key => default"},
+		};
+
+		for (const auto &c: cases) {
+			const auto &text = c.first;
+			CAPTURE(text);
+			kv_entries res;
+			struct rspamd_map map{};
+			map.name = (char *) "test";
+			struct map_cb_data cbd{};
+			cbd.map = &map;
+			cbd.cur_data = &res;
+
+			/* The next byte after the text is not accessible */
+			auto *chunk = pages + page_size - text.size();
+			memcpy(chunk, text.data(), text.size());
+			rspamd_parse_kv_list(chunk, (int) text.size(), &cbd, insert_kv_entry, "default", TRUE);
+			CHECK(res == kv_entries{c.second});
+		}
+
+		munmap(pages, page_size * 2);
+	}
+
+	/* Loads a key/value map from a file with the reader that is used in production */
+	static auto load_kv_file(const std::string &content) -> kv_entries
+	{
+		kv_entries res;
+		char fname[] = "/tmp/rspamd-map-test-XXXXXX";
+		int fd = mkstemp(fname);
+		REQUIRE(fd != -1);
+		auto written = write(fd, content.data(), content.size());
+		close(fd);
+
+		struct rspamd_map map{};
+		struct rspamd_map_shared_data shared{};
+		struct file_map_data file{};
+		struct rspamd_map_backend backend{};
+		void *user_data = &res;
+
+		map.name = (char *) "test";
+		rspamd_strlcpy(map.tag, "test", sizeof(map.tag));
+		map.user_data = &user_data;
+		map.shared = &shared;
+		map.event_loop = ev_loop_new(EVFLAG_AUTO);
+		map.backends = g_ptr_array_new();
+		map.read_callback = [](char *chunk, int len, struct map_cb_data *cbd, gboolean final) -> char * {
+			cbd->cur_data = cbd->prev_data;
+			return rspamd_parse_kv_list(chunk, len, cbd, insert_kv_entry, "default", final);
+		};
+		map.fin_callback = [](struct map_cb_data *, void **) {};
+
+		file.filename = fname;
+		ev_stat_init(&file.st_ev, +[](struct ev_loop *, ev_stat *, int) {}, fname, 0.);
+		backend.protocol = MAP_PROTO_FILE;
+		backend.data.fd = &file;
+		g_ptr_array_add(map.backends, &backend);
+
+		struct rspamd_config cfg{};
+		cfg.maps = g_list_append(nullptr, &map);
+		rspamd_map_preload(&cfg);
+
+		g_list_free(cfg.maps);
+		g_ptr_array_free(map.backends, TRUE);
+		ev_loop_destroy(map.event_loop);
+		unlink(fname);
+		REQUIRE(written == (ssize_t) content.size());
+
+		return res;
+	}
+
+	TEST_CASE("key/value map file that is larger than one read")
+	{
+		/* Map files are read by this size */
+		constexpr std::size_t read_size = 1024 * 1024;
+
+		SUBCASE("an entry on the border of two reads")
+		{
+			const std::string entries = "first value1\nsecond value2\nthird\nfourth  value4\n";
+			const kv_entries expected{
+				"first => value1",
+				"second => value2",
+				"third => default",
+				"fourth => value4",
+			};
+
+			for (std::size_t in_first_read = 0; in_first_read < entries.size(); in_first_read++) {
+				CAPTURE(in_first_read);
+				std::string content(read_size - in_first_read, '#');
+				content.back() = '\n';
+				CHECK(load_kv_file(content + entries) == expected);
+			}
+		}
+
+		SUBCASE("an entry that is larger than one read")
+		{
+			const std::string big(read_size * 5 / 2, 'v');
+
+			for (const auto &before: {std::string{}, std::string{"first value1\n"}}) {
+				CAPTURE(before);
+				auto res = load_kv_file(before + "big " + big + "\nlast value2\n");
+				if (!before.empty()) {
+					REQUIRE(!res.empty());
+					CHECK(res.front() == "first => value1");
+					res.erase(res.begin());
+				}
+				REQUIRE(res.size() == 2);
+				/* Not decomposed, as a failure would print megabytes */
+				CHECK((res[0] == "big => " + big));
+				CHECK(res[1] == "last => value2");
+			}
+		}
 	}
 }
 

@@ -70,7 +70,7 @@ struct rspamd_ssl_connection {
 	rspamd_ssl_handler_t handler;
 	rspamd_ssl_error_handler_t err_handler;
 	gpointer handler_data;
-	char log_tag[8];
+	char log_tag[MEMPOOL_UID_LEN];
 };
 
 #define msg_debug_ssl(...) rspamd_conditional_debug_fast(NULL, NULL,                              \
@@ -692,8 +692,8 @@ rspamd_ssl_connection_new(gpointer ssl_ctx, struct ev_loop *ev_base,
 		rspamd_strlcpy(conn->log_tag, log_tag, sizeof(conn->log_tag));
 	}
 	else {
-		rspamd_random_hex(conn->log_tag, sizeof(log_tag) - 1);
-		conn->log_tag[sizeof(log_tag) - 1] = '\0';
+		rspamd_random_hex(conn->log_tag, sizeof(conn->log_tag) - 1);
+		conn->log_tag[sizeof(conn->log_tag) - 1] = '\0';
 	}
 
 	return conn;
@@ -1183,7 +1183,7 @@ rspamd_init_ssl_ctx_common(void)
 
 	ret->s = ssl_ctx;
 	ret->sessions = rspamd_lru_hash_new_full(client_cache_size,
-											 g_free, (GDestroyNotify) SSL_SESSION_free, rspamd_str_hash,
+											 g_free, (GDestroyNotify) SSL_SESSION_free, rspamd_str_hash_secure,
 											 rspamd_str_equal);
 	SSL_CTX_set_app_data(ssl_ctx, ret);
 	SSL_CTX_sess_set_new_cb(ssl_ctx, rspamd_ssl_new_client_session);

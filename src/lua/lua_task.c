@@ -1287,6 +1287,9 @@ LUA_FUNCTION_DEF(task, set_flag);
  * - `learn_spam`: learn message as spam
  * - `learn_ham`: learn message as ham
  * - `broken_headers`: header data is broken for a message
+ * - `read_only`: the client has used the read-only password of the controller,
+ *   so a plugin must not sign, train or do anything else that needs the enable
+ *   password; this flag cannot be set from Lua
  * @param {string} flag to check
  * @return {boolean} true if flags is set
  */
@@ -6664,6 +6667,8 @@ lua_task_has_flag(lua_State *L)
 						  RSPAMD_TASK_FLAG_MESSAGE_REWRITE);
 		LUA_TASK_GET_PROTOCOL_FLAG(flag, "milter",
 								   RSPAMD_TASK_PROTOCOL_FLAG_MILTER);
+		LUA_TASK_GET_PROTOCOL_FLAG(flag, "read_only",
+								   RSPAMD_TASK_PROTOCOL_FLAG_READ_ONLY);
 
 		if (!found && strcmp(flag, "hang_blocked") == 0) {
 			/* Not a flag bit: soft rejected by the hang blacklist, not parsed */
@@ -7107,6 +7112,29 @@ lua_task_merge_and_apply_settings(lua_State *L)
 	return 1;
 }
 
+/*
+ * Replaces a header in hdrs with an array of its values: a repeated key has a
+ * chain of them
+ */
+static void
+lua_task_milter_header_to_array(ucl_object_t *hdrs, const ucl_object_t *hdr)
+{
+	ucl_object_t *ar = ucl_object_typed_new(UCL_ARRAY);
+	ucl_object_t *val = ucl_object_copy(hdr), *next;
+	gsize klen;
+	const char *key = ucl_object_keyl(hdr, &klen);
+
+	for (; val != NULL; val = next) {
+		next = val->next;
+		val->next = NULL;
+		val->prev = val;
+		ucl_array_append(ar, val);
+	}
+
+	/* The key belongs to the replaced header, so it is copied */
+	ucl_object_replace_key(hdrs, ar, key, klen, true);
+}
+
 static int
 lua_task_set_milter_reply(lua_State *L)
 {
@@ -7158,20 +7186,19 @@ lua_task_set_milter_reply(lua_State *L)
 
 					existing = ucl_object_lookup_len(add_hdrs, key, klen);
 
-					if (existing && ucl_object_type(existing) != UCL_ARRAY) {
-						ucl_object_t *ar = ucl_object_typed_new(UCL_ARRAY);
-
-						ucl_array_append(ar, ucl_object_ref(existing));
-						/* Avoid double refcount */
-						key = ucl_object_keyl(existing, &klen);
-						ucl_object_delete_keyl((ucl_object_t *) add_hdrs, key, klen);
-						ucl_object_insert_key((ucl_object_t *) add_hdrs,
-											  ar, key, klen, false);
+					if (existing) {
+						if (ucl_object_type(existing) != UCL_ARRAY) {
+							lua_task_milter_header_to_array((ucl_object_t *) add_hdrs, existing);
+						}
+						if (cur->next != NULL && ucl_object_type(cur) != UCL_ARRAY) {
+							lua_task_milter_header_to_array((ucl_object_t *) nadd_hdrs, cur);
+						}
 					}
 				}
 			}
 
-			if (!ucl_object_merge(prev, reply, false)) {
+			/* References would not hold all values of a repeated key */
+			if (!ucl_object_merge(prev, reply, true)) {
 				msg_err_task("internal error: cannot merge two objects when setting milter reply!");
 			}
 			ucl_object_unref(reply);

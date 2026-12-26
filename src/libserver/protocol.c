@@ -321,6 +321,27 @@ rspamd_protocol_handle_url(struct rspamd_task *task,
 				continue;
 			}
 
+			if (rspamd_protocol_is_privileged_header(key)) {
+				/*
+				 * A query argument is all that a forged or redirected GET can
+				 * carry, so the privileged message source controls are only
+				 * ever taken from real request headers, whatever the transport
+				 */
+				msg_info_protocol("deny privileged message source query "
+								  "argument %T from %s: file/shm inputs must be "
+								  "passed as request headers",
+								  key,
+								  rspamd_inet_address_to_string_pretty(task->client_addr));
+				g_set_error(&task->err, rspamd_protocol_quark(), 400,
+							"file and shm message sources are not allowed "
+							"as query arguments");
+				/* This is a client error, so report it as a genuine 400 */
+				task->protocol_flags |= RSPAMD_TASK_PROTOCOL_FLAG_VERBATIM_ERR_CODE;
+				g_hash_table_unref(query_args);
+
+				return FALSE;
+			}
+
 			key_cpy = rspamd_mempool_ftokdup(task->task_pool, key);
 
 			rspamd_http_message_add_header_len(msg, key_cpy,
@@ -340,9 +361,25 @@ err:
 	return FALSE;
 }
 
+/*
+ * Remembers the request position of a recipient that does not parse, so that
+ * its ESMTP arguments are dropped with it
+ */
+static void
+rspamd_protocol_add_bad_rcpt(GArray **bad_rcpts, gulong rcpt_pos)
+{
+	if (*bad_rcpts == NULL) {
+		*bad_rcpts = g_array_new(FALSE, FALSE, sizeof(gulong));
+	}
+
+	g_array_append_val(*bad_rcpts, rcpt_pos);
+}
+
 static void
 rspamd_protocol_process_recipients(struct rspamd_task *task,
-								   const rspamd_ftok_t *hdr)
+								   const rspamd_ftok_t *hdr,
+								   gulong *rcpt_pos,
+								   GArray **bad_rcpts)
 {
 	enum {
 		skip_spaces,
@@ -407,7 +444,9 @@ rspamd_protocol_process_recipients(struct rspamd_task *task,
 					msg_err_protocol("bad rcpt address: '%*s'",
 									 (int) (p - start_addr), start_addr);
 					task->flags |= RSPAMD_TASK_FLAG_BROKEN_HEADERS;
+					rspamd_protocol_add_bad_rcpt(bad_rcpts, *rcpt_pos);
 				}
+				(*rcpt_pos)++;
 				start_addr = NULL;
 				p++;
 				state = skip_spaces;
@@ -437,7 +476,9 @@ rspamd_protocol_process_recipients(struct rspamd_task *task,
 				msg_err_protocol("bad rcpt address: '%*s'",
 								 (int) (end - start_addr), start_addr);
 				task->flags |= RSPAMD_TASK_FLAG_BROKEN_HEADERS;
+				rspamd_protocol_add_bad_rcpt(bad_rcpts, *rcpt_pos);
 			}
+			(*rcpt_pos)++;
 			break;
 		case skip_spaces:
 			/* Do nothing */
@@ -447,6 +488,8 @@ rspamd_protocol_process_recipients(struct rspamd_task *task,
 			msg_err_protocol("bad state when parsing rcpt address: '%*s'",
 							 (int) (end - start_addr), start_addr);
 			task->flags |= RSPAMD_TASK_FLAG_BROKEN_HEADERS;
+			rspamd_protocol_add_bad_rcpt(bad_rcpts, *rcpt_pos);
+			(*rcpt_pos)++;
 		}
 	}
 }
@@ -778,14 +821,51 @@ rspamd_protocol_add_rcpt_esmtp_arg(struct rspamd_task *task,
 }
 
 /*
- * TRUE if `hn_tok` names one of the privileged message source controls
- * (File/Path/Shm/Shm-Offset/Shm-Length), which make rspamd read the message
- * from a local object named by the client.
- *
+ * Recipient indexes of ESMTP arguments are request positions, but a recipient
+ * that does not parse is not added to rcpt_envelope: drop its arguments and
+ * move the next ones down, so that they stay aligned as in milter. Arguments
+ * and recipients can come in any order, so this runs once all are parsed.
+ * Positions in `bad_rcpts` are ascending; the array is freed here.
+ */
+static void
+rspamd_protocol_reindex_rcpt_esmtp_args(GPtrArray *args, GArray *bad_rcpts)
+{
+	unsigned int i, nbad = 0, dst = 0;
+
+	if (bad_rcpts == NULL) {
+		return;
+	}
+
+	if (args != NULL) {
+		for (i = 0; i < args->len; i++) {
+			gpointer rcpt_args = g_ptr_array_index(args, i);
+
+			if (nbad < bad_rcpts->len &&
+				g_array_index(bad_rcpts, gulong, nbad) == i) {
+				nbad++;
+				rspamd_protocol_esmtp_args_unref(rcpt_args);
+			}
+			else {
+				g_ptr_array_index(args, dst++) = rcpt_args;
+			}
+		}
+
+		/* Clear the moved slots, so that shrinking does not unref them */
+		for (i = dst; i < args->len; i++) {
+			g_ptr_array_index(args, i) = NULL;
+		}
+
+		g_ptr_array_set_size(args, dst);
+	}
+
+	g_array_free(bad_rcpts, TRUE);
+}
+
+/*
  * `Filename` is intentionally not matched here: it is descriptive metadata and
  * it never selects a message source.
  */
-static gboolean
+gboolean
 rspamd_protocol_is_privileged_header(const rspamd_ftok_t *hn_tok)
 {
 	static const rspamd_ftok_t privileged_headers[] = {
@@ -823,16 +903,8 @@ rspamd_protocol_check_privileged_header(struct rspamd_task *task,
 		return TRUE;
 	}
 
-	msg_info_protocol("deny privileged message source header %T from %s: this "
-					  "connection is not permitted to use file/shm inputs; set "
-					  "`allow_file_and_shm_inputs = true` for this worker if all "
-					  "of its clients are trusted",
-					  hn_tok,
-					  rspamd_inet_address_to_string_pretty(task->client_addr));
-	g_set_error(&task->err, rspamd_protocol_quark(), 400,
-				"file and shm message sources are not allowed on this connection");
-	/* This is a client error, so report it as a genuine 400 */
-	task->protocol_flags |= RSPAMD_TASK_PROTOCOL_FLAG_VERBATIM_ERR_CODE;
+	msg_info_protocol("privileged message source header: %T", hn_tok);
+	rspamd_task_deny_file_shm_input(task, rspamd_protocol_quark(), "file and shm");
 
 	return FALSE;
 }
@@ -850,6 +922,10 @@ rspamd_protocol_handle_headers(struct rspamd_task *task,
 	gboolean has_ip = FALSE, seen_settings_header = FALSE;
 	struct rspamd_http_header *header, *h;
 	char *ntok;
+	/* Arguments set before (e.g. by milter) are not indexed by this request */
+	GPtrArray *preset_rcpt_args = task->rcpt_esmtp_args;
+	GArray *bad_rcpts = NULL;
+	gulong rcpt_pos = 0;
 
 	kh_foreach_value (msg->headers, header, {
 		DL_FOREACH (header, h) {
@@ -931,7 +1007,8 @@ rspamd_protocol_handle_headers(struct rspamd_task *task,
 		case 'R':
 			IF_HEADER(RCPT_HEADER)
 			{
-				rspamd_protocol_process_recipients(task, hv_tok);
+				rspamd_protocol_process_recipients(task, hv_tok,
+												   &rcpt_pos, &bad_rcpts);
 				msg_debug_protocol("read rcpt header, value: %T", hv_tok);
 			}
 			IF_HEADER(RAW_DATA_HEADER)
@@ -1180,12 +1257,19 @@ rspamd_protocol_handle_headers(struct rspamd_task *task,
 				 * way they reach rspamd_task_load_message
 				 */
 				if (!rspamd_protocol_check_privileged_header (task, hn_tok)) {
+		if (bad_rcpts) {
+			g_array_free(bad_rcpts, TRUE);
+		}
+
 		return FALSE;
 				}
 
 				rspamd_task_add_request_header (task, hn_tok, hv_tok);
 }
 }); /* End of kh_foreach_value */
+
+rspamd_protocol_reindex_rcpt_esmtp_args(
+	preset_rcpt_args == NULL ? task->rcpt_esmtp_args : NULL, bad_rcpts);
 
 if (seen_settings_header && task->settings_elt) {
 	msg_info_task("both settings id %s and settings header are present, "
@@ -1998,7 +2082,9 @@ rspamd_protocol_write_ucl(struct rspamd_task *task,
 
 			while ((cur = ucl_object_iterate(task->messages, &iter, true)) != NULL) {
 				if (cur->type == UCL_STRING) {
-					ucl_array_append(msg_object, ucl_object_ref(cur));
+					/* It can be one of several messages with the same key */
+					ucl_array_append(msg_object,
+									 ucl_object_fromstring(ucl_object_tostring(cur)));
 				}
 			}
 
@@ -2646,6 +2732,34 @@ rspamd_protocol_metadata_add_header(struct rspamd_task *task,
 }
 
 /*
+ * Returns a string of the metadata as a C string. Some msgpack libraries write
+ * strings as binary data, which has no terminating zero and is not returned by
+ * ucl_object_tostring
+ */
+static const char *
+rspamd_protocol_metadata_string(struct rspamd_task *task, const ucl_object_t *elt)
+{
+	const char *str = NULL;
+	size_t len = 0;
+	char *res;
+
+	if (!(elt->flags & UCL_OBJECT_BINARY)) {
+		str = ucl_object_tostring(elt);
+		return str ? str : "";
+	}
+
+	ucl_object_tolstring_safe(elt, &str, &len);
+	res = rspamd_mempool_alloc(task->task_pool, len + 1);
+
+	if (str != NULL && len > 0) {
+		memcpy(res, str, len);
+	}
+	res[len] = '\0';
+
+	return res;
+}
+
+/*
  * Handle metadata from a parsed UCL object for v3 protocol.
  * Maps structured metadata fields to task fields.
  */
@@ -2655,6 +2769,8 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 {
 	const ucl_object_t *elt, *cur;
 	gboolean has_ip = FALSE;
+	GPtrArray *preset_rcpt_args = task->rcpt_esmtp_args;
+	GArray *bad_rcpts = NULL;
 
 	if (!metadata || ucl_object_type(metadata) != UCL_OBJECT) {
 		g_set_error(&task->err, rspamd_protocol_quark(), 400,
@@ -2665,7 +2781,7 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 	/* from */
 	elt = ucl_object_lookup(metadata, "from");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		const char *from_str = ucl_object_tostring(elt);
+		const char *from_str = rspamd_protocol_metadata_string(task, elt);
 		rspamd_protocol_set_from_envelope(task, from_str, strlen(from_str));
 	}
 
@@ -2674,10 +2790,11 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 	if (elt) {
 		if (ucl_object_type(elt) == UCL_ARRAY) {
 			ucl_object_iter_t it = NULL;
+			gulong rcpt_pos = 0;
 
 			while ((cur = ucl_object_iterate(elt, &it, true)) != NULL) {
 				if (ucl_object_type(cur) == UCL_STRING) {
-					const char *rcpt_str = ucl_object_tostring(cur);
+					const char *rcpt_str = rspamd_protocol_metadata_string(task, cur);
 					struct rspamd_email_address *addr =
 						rspamd_email_address_from_smtp(rcpt_str, strlen(rcpt_str));
 
@@ -2690,13 +2807,19 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 					else {
 						msg_err_protocol("bad rcpt in metadata: '%s'", rcpt_str);
 						task->flags |= RSPAMD_TASK_FLAG_BROKEN_HEADERS;
+						rspamd_protocol_add_bad_rcpt(&bad_rcpts, rcpt_pos);
 					}
 				}
+				else {
+					rspamd_protocol_add_bad_rcpt(&bad_rcpts, rcpt_pos);
+				}
+
+				rcpt_pos++;
 			}
 		}
 		else if (ucl_object_type(elt) == UCL_STRING) {
 			/* Single recipient as string */
-			const char *rcpt_str = ucl_object_tostring(elt);
+			const char *rcpt_str = rspamd_protocol_metadata_string(task, elt);
 			struct rspamd_email_address *addr =
 				rspamd_email_address_from_smtp(rcpt_str, strlen(rcpt_str));
 
@@ -2706,13 +2829,18 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 				}
 				g_ptr_array_add(task->rcpt_envelope, addr);
 			}
+			else {
+				msg_err_protocol("bad rcpt in metadata: '%s'", rcpt_str);
+				task->flags |= RSPAMD_TASK_FLAG_BROKEN_HEADERS;
+				rspamd_protocol_add_bad_rcpt(&bad_rcpts, 0);
+			}
 		}
 	}
 
 	/* ip */
 	elt = ucl_object_lookup(metadata, "ip");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		const char *ip_str = ucl_object_tostring(elt);
+		const char *ip_str = rspamd_protocol_metadata_string(task, elt);
 		rspamd_protocol_set_ip(task, ip_str, strlen(ip_str), &has_ip);
 	}
 
@@ -2723,25 +2851,25 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 	/* helo */
 	elt = ucl_object_lookup(metadata, "helo");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		task->helo = rspamd_mempool_strdup(task->task_pool, ucl_object_tostring(elt));
+		task->helo = rspamd_mempool_strdup(task->task_pool, rspamd_protocol_metadata_string(task, elt));
 	}
 
 	/* hostname */
 	elt = ucl_object_lookup(metadata, "hostname");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		task->hostname = rspamd_mempool_strdup(task->task_pool, ucl_object_tostring(elt));
+		task->hostname = rspamd_mempool_strdup(task->task_pool, rspamd_protocol_metadata_string(task, elt));
 	}
 
 	/* queue_id */
 	elt = ucl_object_lookup(metadata, "queue_id");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		task->queue_id = rspamd_mempool_strdup(task->task_pool, ucl_object_tostring(elt));
+		task->queue_id = rspamd_mempool_strdup(task->task_pool, rspamd_protocol_metadata_string(task, elt));
 	}
 
 	/* user */
 	elt = ucl_object_lookup(metadata, "user");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		task->auth_user = rspamd_mempool_strdup(task->task_pool, ucl_object_tostring(elt));
+		task->auth_user = rspamd_mempool_strdup(task->task_pool, rspamd_protocol_metadata_string(task, elt));
 	}
 
 	/* deliver_to */
@@ -2760,7 +2888,7 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 	/* settings_id */
 	elt = ucl_object_lookup(metadata, "settings_id");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		const char *sid = ucl_object_tostring(elt);
+		const char *sid = rspamd_protocol_metadata_string(task, elt);
 		rspamd_protocol_set_settings_id(task, sid, strlen(sid));
 	}
 
@@ -2814,14 +2942,14 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 	/* mta.tag */
 	elt = ucl_object_lookup_path(metadata, "mta.tag");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		char *mta_tag = rspamd_mempool_strdup(task->task_pool, ucl_object_tostring(elt));
+		char *mta_tag = rspamd_mempool_strdup(task->task_pool, rspamd_protocol_metadata_string(task, elt));
 		rspamd_mempool_set_variable(task->task_pool, RSPAMD_MEMPOOL_MTA_TAG, mta_tag, NULL);
 	}
 
 	/* mta.name */
 	elt = ucl_object_lookup_path(metadata, "mta.name");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		char *mta_name = rspamd_mempool_strdup(task->task_pool, ucl_object_tostring(elt));
+		char *mta_name = rspamd_mempool_strdup(task->task_pool, rspamd_protocol_metadata_string(task, elt));
 		rspamd_mempool_set_variable(task->task_pool, RSPAMD_MEMPOOL_MTA_NAME, mta_name, NULL);
 	}
 
@@ -2832,7 +2960,7 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 
 		while ((cur = ucl_object_iterate(elt, &it, true)) != NULL) {
 			if (ucl_object_type(cur) == UCL_STRING) {
-				const char *flag_str = ucl_object_tostring(cur);
+				const char *flag_str = rspamd_protocol_metadata_string(task, cur);
 				rspamd_protocol_handle_flag(task, flag_str, strlen(flag_str));
 			}
 		}
@@ -2849,7 +2977,7 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 	/* log_tag */
 	elt = ucl_object_lookup(metadata, "log_tag");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		const char *tag = ucl_object_tostring(elt);
+		const char *tag = rspamd_protocol_metadata_string(task, elt);
 		rspamd_protocol_set_log_tag(task, tag, strlen(tag));
 	}
 
@@ -2860,7 +2988,7 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 		while ((cur = ucl_object_iterate(elt, &it, true)) != NULL) {
 			if (ucl_object_type(cur) == UCL_STRING) {
 				const char *key = ucl_object_key(cur);
-				const char *val = ucl_object_tostring(cur);
+				const char *val = rspamd_protocol_metadata_string(task, cur);
 				rspamd_protocol_add_mail_esmtp_arg(task,
 												   key, strlen(key), val, strlen(val));
 			}
@@ -2890,7 +3018,7 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 				while ((kv = ucl_object_iterate(cur, &obj_it, true)) != NULL) {
 					if (ucl_object_type(kv) == UCL_STRING) {
 						const char *key = ucl_object_key(kv);
-						const char *val = ucl_object_tostring(kv);
+						const char *val = rspamd_protocol_metadata_string(task, kv);
 						rspamd_protocol_add_rcpt_esmtp_arg(task, rcpt_idx,
 														   key, strlen(key), val, strlen(val));
 					}
@@ -2903,6 +3031,9 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 			rcpt_idx++;
 		}
 	}
+
+	rspamd_protocol_reindex_rcpt_esmtp_args(
+		preset_rcpt_args == NULL ? task->rcpt_esmtp_args : NULL, bad_rcpts);
 
 	/*
 	 * headers (object: header-name -> string value, or array of strings when a
@@ -3054,16 +3185,7 @@ rspamd_protocol_handle_v3_request(struct rspamd_task *task,
 			 * looked at, so no shm_open/fstat/mmap happens otherwise.
 			 */
 			if (!rspamd_task_allow_file_shm_input(task)) {
-				msg_info_protocol("deny v3 shm request body from %s: this "
-								  "connection is not permitted to use file/shm "
-								  "inputs; set `allow_file_and_shm_inputs = true` "
-								  "for this worker if all of its clients are trusted",
-								  rspamd_inet_address_to_string_pretty(task->client_addr));
-				g_set_error(&task->err, rspamd_protocol_quark(), 400,
-							"file and shm message sources are not allowed "
-							"on this connection");
-				/* This is a client error, so report it as a genuine 400 */
-				task->protocol_flags |= RSPAMD_TASK_PROTOCOL_FLAG_VERBATIM_ERR_CODE;
+				rspamd_task_deny_file_shm_input(task, rspamd_protocol_quark(), "file and shm");
 
 				return FALSE;
 			}
@@ -3227,16 +3349,7 @@ rspamd_protocol_handle_v3_request(struct rspamd_task *task,
 		(file_elt != NULL || shm_elt != NULL ||
 		 ucl_object_lookup(metadata_obj, "shm_offset") != NULL ||
 		 ucl_object_lookup(metadata_obj, "shm_length") != NULL)) {
-		msg_info_protocol("deny v3 metadata file/shm message source from %s: this "
-						  "connection is not permitted to use file/shm inputs; set "
-						  "`allow_file_and_shm_inputs = true` for this worker if all "
-						  "of its clients are trusted",
-						  rspamd_inet_address_to_string_pretty(task->client_addr));
-		g_set_error(&task->err, rspamd_protocol_quark(), 400,
-					"'file' and 'shm' metadata message sources are not allowed "
-					"on this connection");
-		/* This is a client error, so report it as a genuine 400 */
-		task->protocol_flags |= RSPAMD_TASK_PROTOCOL_FLAG_VERBATIM_ERR_CODE;
+		rspamd_task_deny_file_shm_input(task, rspamd_protocol_quark(), "'file' and 'shm' metadata");
 
 		return FALSE;
 	}
@@ -3252,7 +3365,8 @@ rspamd_protocol_handle_v3_request(struct rspamd_task *task,
 			return FALSE;
 		}
 
-		task->msg.fpath = rspamd_mempool_strdup(task->task_pool, fpath);
+		task->msg.fpath = rspamd_mempool_strdup(task->task_pool,
+												rspamd_protocol_metadata_string(task, file_elt));
 
 		/* Synthesize a request header so rspamd_task_load_message's file path works */
 		rspamd_protocol_metadata_add_header(task, "file", sizeof("file") - 1,

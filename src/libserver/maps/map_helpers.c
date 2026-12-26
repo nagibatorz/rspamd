@@ -110,7 +110,7 @@ struct RSPAMD_ALIGNED(64) rspamd_regexp_map_helper {
 
 #define MAP_STORE_KEY                                 \
 	do {                                              \
-		while (g_ascii_isspace(*c) && p > c) { c++; } \
+		while (p > c && g_ascii_isspace(*c)) { c++; } \
 		key = g_malloc(p - c + 1);                    \
 		rspamd_strlcpy(key, c, p - c + 1);            \
 		stripped_key = g_strstrip(key);               \
@@ -118,7 +118,7 @@ struct RSPAMD_ALIGNED(64) rspamd_regexp_map_helper {
 
 #define MAP_STORE_VALUE                               \
 	do {                                              \
-		while (g_ascii_isspace(*c) && p > c) { c++; } \
+		while (p > c && g_ascii_isspace(*c)) { c++; } \
 		value = g_malloc(p - c + 1);                  \
 		rspamd_strlcpy(value, c, p - c + 1);          \
 		stripped_value = g_strstrip(value);           \
@@ -149,11 +149,14 @@ rspamd_parse_kv_list(
 	};
 
 	char *c, *p, *key = NULL, *value = NULL, *stripped_key, *stripped_value, *end;
+	/* Start of the current entry including its quote, if any */
+	char *entry;
 	struct rspamd_map *map = data->map;
 	unsigned int line_number = 0;
 
 	p = chunk;
 	c = p;
+	entry = p;
 	end = p + len;
 
 	while (p < end) {
@@ -163,6 +166,8 @@ rspamd_parse_kv_list(
 				p++;
 			}
 			else {
+				entry = p;
+
 				if (*p == '"') {
 					p++;
 					c = p;
@@ -426,6 +431,8 @@ rspamd_parse_kv_list(
 		case map_read_key:
 		case map_read_key_slashed:
 		case map_read_key_quoted:
+		case map_backslash_quoted:
+		case map_backslash_slashed:
 		case map_read_key_after_slash:
 			if (p - c > 0) {
 				/* Store a single key */
@@ -436,6 +443,14 @@ rspamd_parse_kv_list(
 				g_free(key);
 				key = NULL;
 			}
+			break;
+		case map_skip_spaces_after_key:
+			/* There is a key but no value */
+			func(data->cur_data, stripped_key, default_value);
+			msg_debug_map("insert key only pair: %s -> %s",
+						  stripped_key, default_value);
+			g_free(key);
+			key = NULL;
 			break;
 		case map_read_value:
 			if (key == NULL) {
@@ -468,8 +483,32 @@ rspamd_parse_kv_list(
 
 		data->state = map_skip_spaces_before_key;
 	}
+	else {
+		switch (data->state) {
+		case map_read_key:
+		case map_read_key_quoted:
+		case map_read_key_slashed:
+		case map_skip_spaces_after_key:
+		case map_backslash_quoted:
+		case map_backslash_slashed:
+		case map_read_key_after_slash:
+		case map_read_value:
+			/*
+			 * The rest of this entry is in the next chunk. A key that has been
+			 * read is not kept between the calls, so parse the entry again
+			 * from its start when all of it is there.
+			 */
+			g_free(key);
+			data->state = map_skip_spaces_before_key;
 
-	return c;
+			return entry;
+		default:
+			/* Between the entries or in a comment: nothing to repeat */
+			break;
+		}
+	}
+
+	return p;
 }
 
 /**

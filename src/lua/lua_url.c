@@ -1007,8 +1007,10 @@ lua_url_get_visible(lua_State *L)
 	LUA_TRACE_POINT;
 	struct rspamd_lua_url *url = lua_check_url(L, 1);
 
-	if (url != NULL && url->url->ext && url->url->ext->visible_part) {
-		lua_pushstring(L, url->url->ext->visible_part);
+	const char *visible = url != NULL ? rspamd_url_get_visible_part(url->url) : NULL;
+
+	if (visible != NULL) {
+		lua_pushstring(L, visible);
 	}
 	else {
 		lua_pushnil(L);
@@ -1367,6 +1369,8 @@ lua_url_all(lua_State *L)
  * - `zw_spaces`: URL has some zero width spaces
  * - `url_displayed`: URL has some other url-like string in visible part
  * - `image`: URL is from src attribute of img HTML tag
+ * - `charset_hidden`: URL is hidden by the charset guessed for its part and
+ * shown by clients that do not guess
  * @return {table} URL flags
  */
 #define PUSH_FLAG(fl)                                         \

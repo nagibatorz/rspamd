@@ -377,6 +377,16 @@ PHISH_SENDER_A_2
   ...  Settings={symbols_enabled = [MULTIPLE_UNIQUE_HEADERS]}
   Expect Symbol With Score And Exact Options  MULTIPLE_UNIQUE_HEADERS  7.0  From
 
+Repeated Content-Transfer-Encoding in a MIME part
+  Scan File  ${RSPAMD_TESTDIR}/messages/part_dup_cte.eml
+  ...  Settings={symbols_enabled = [MULTIPLE_UNIQUE_HEADERS]}
+  Expect Symbol With Score And Exact Options  MULTIPLE_UNIQUE_HEADERS  7.0  Content-Transfer-Encoding
+
+Repeated Content-Type in a MIME part
+  Scan File  ${RSPAMD_TESTDIR}/messages/part_dup_ct.eml
+  ...  Settings={symbols_enabled = [MULTIPLE_UNIQUE_HEADERS]}
+  Expect Symbol With Score And Exact Options  MULTIPLE_UNIQUE_HEADERS  7.0  Content-Type
+
 PHISH_SENDER_B
   Scan File  ${RSPAMD_TESTDIR}/messages/phish_sender2.eml
   ...  Settings={symbols_enabled = [BROKEN_HEADERS]}
@@ -426,6 +436,18 @@ SUBJECT_HAS_CURRENCY
   ...  Settings={symbols_enabled = [SUBJECT_HAS_CURRENCY]}
   Expect Symbol  SUBJECT_HAS_CURRENCY
 
+CHARSET_HIDDEN_URL
+  # No charset, Shift_JIS is guessed: its lead byte takes the first letter of the link
+  Scan File  ${RSPAMD_TESTDIR}/messages/charset_hidden_url.eml
+  ...  Settings={symbols_enabled = [CHARSET_HIDDEN_URL]}
+  Expect Symbol With Exact Options  CHARSET_HIDDEN_URL  hidden.example.com
+
+CHARSET_HIDDEN_URL shown link
+  # The link is in both reads, with another tail in the single-byte one
+  Scan File  ${RSPAMD_TESTDIR}/messages/charset_shown_url.eml
+  ...  Settings={symbols_enabled = [CHARSET_HIDDEN_URL]}
+  Do Not Expect Symbol  CHARSET_HIDDEN_URL
+
 DATE_FAR_FUTURE_NO_TZ
   Scan File  ${RSPAMD_TESTDIR}/messages/date_no_tz_future.eml
   ...  Settings={symbols_enabled = [INVALID_DATE, DATE_FAR_FUTURE_NO_TZ, DATE_IN_FUTURE]}
@@ -470,7 +492,40 @@ FORGED_X_MAILER NOT IOS BUILD
   Expect Symbol  FORGED_X_MAILER
   Do Not Expect Symbol  APPLE_IOS_MAILER
 
+HTML image in a link
+  Scan File  ${RSPAMD_TESTDIR}/messages/html_image_in_link.eml
+  ...  Settings={symbols_enabled = [HTML_SHORT_LINK_IMG_1, R_EMPTY_IMAGE, R_SUSPICIOUS_IMAGES]}
+  Expect Symbol  HTML_SHORT_LINK_IMG_1
+  Expect Symbol  R_SUSPICIOUS_IMAGES
+  Do Not Expect Symbol  R_EMPTY_IMAGE
+
+HTML image after a link
+  Scan File  ${RSPAMD_TESTDIR}/messages/html_image_after_link.eml
+  ...  Settings={symbols_enabled = [HTML_SHORT_LINK_IMG_1, R_EMPTY_IMAGE, R_SUSPICIOUS_IMAGES]}
+  Expect Symbol  R_EMPTY_IMAGE
+  Do Not Expect Symbol  HTML_SHORT_LINK_IMG_1
+  Do Not Expect Symbol  R_SUSPICIOUS_IMAGES
+
+HEADER_RCONFIRM_MISMATCH
+  # An address with characters that are special in a Lua pattern is equal to itself
+  FOR  ${confirm}  IN  user+tag@my-domain.example.com  User+Tag@My-Domain.Example.com
+    Scan With Read Confirmation  ${confirm}
+    Do Not Expect Symbol  HEADER_RCONFIRM_MISMATCH
+  END
+  FOR  ${confirm}  IN  tag@my-domain.example.com  .*@my-domain.example.com  user@example.net
+    Scan With Read Confirmation  ${confirm}
+    Expect Symbol  HEADER_RCONFIRM_MISMATCH
+  END
+
 *** Keywords ***
+Scan With Read Confirmation
+  [Arguments]  ${confirm}
+  ${file} =  Set Variable  ${RSPAMD_TMPDIR}/read-confirmation.eml
+  Create File  ${file}
+  ...  From: <user+tag@my-domain.example.com>\r\nX-Confirm-Reading-To: <${confirm}>\r\nSubject: test\r\n\r\nbody\r\n
+  Scan File  ${file}  Settings={symbols_enabled = [HEADER_RCONFIRM_MISMATCH]}
+  Remove File  ${file}
+
 Scan Zone-less Date Ahead
   [Arguments]  ${hours}
   # formatdate gives a locale-independent date in UTC; cutting ' -0000'

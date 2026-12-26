@@ -483,7 +483,7 @@ rspamd_config.PREVIOUSLY_DELIVERED = {
       return false
     end
     for _, rcvd in ipairs(rcvds) do
-      local _, _, addr = rcvd['decoded']:lower():find("%sfor%s<(.-)>")
+      local _, _, addr = rcvd['decoded']:lower():find("%sfor%s<([^<>]*)>")
       if addr then
         for _, toa in ipairs(to) do
           if toa and toa.addr:lower() == addr then
@@ -525,7 +525,8 @@ rspamd_config.HEADER_RCONFIRM_MISMATCH = {
     local cread = task:get_header('X-Confirm-Reading-To')
 
     if task:has_from('mime') then
-      header_from = task:get_from('mime')[1]
+      -- As it was sent, not as the aliases plugin rewrites it
+      header_from = task:get_from({ 'mime', 'orig' })[1]
     end
 
     local header_cread = nil
@@ -537,7 +538,8 @@ rspamd_config.HEADER_RCONFIRM_MISMATCH = {
     end
 
     if header_from and header_cread then
-      if not string.find(header_from['addr'], header_cread['addr']) then
+      -- These are addresses, not Lua patterns
+      if not util.strequal_caseless(header_from['addr'], header_cread['addr']) then
         return true
       end
     end
@@ -608,12 +610,20 @@ local headers_unique = {
   ['Subject'] = 0.7
 }
 
+-- Headers that must not repeat in a MIME part either: readers do not agree on
+-- which one of two they take, so a part can be shown as what is not scanned
+local part_headers_unique = {
+  'Content-Type',
+  'Content-Transfer-Encoding',
+}
+
 local multiple_unique_headers_id = rspamd_config:register_symbol {
   name = 'MULTIPLE_UNIQUE_HEADERS',
   callback = function(task)
     local res = 0
     local max_mult = 0.0
     local res_tbl = {}
+    local repeated = {}
     local found = 0
 
     for hdr, mult in pairs(headers_unique) do
@@ -622,9 +632,24 @@ local multiple_unique_headers_id = rspamd_config:register_symbol {
 
       if hc > 1 then
         res = res + 1
+        repeated[hdr] = true
         table.insert(res_tbl, hdr)
         if max_mult < mult then
           max_mult = mult
+        end
+      end
+    end
+
+    -- The headers of the message are checked above, these are of its parts
+    for _, part in ipairs(task:get_parts() or {}) do
+      for _, hdr in ipairs(part_headers_unique) do
+        if not repeated[hdr] and part:get_header_count(hdr) > 1 then
+          res = res + 1
+          repeated[hdr] = true
+          table.insert(res_tbl, hdr)
+          if max_mult < headers_unique[hdr] then
+            max_mult = headers_unique[hdr]
+          end
         end
       end
     end
@@ -1047,6 +1072,12 @@ rspamd_config:register_symbol {
   description = 'Some of the recipients match the envelope',
 }
 
+-- Plain searches: 'filename=.+%.asc' rescans the header from every 'filename='
+local function cd_has_asc_filename(cd)
+  local _, e = cd:find('filename=', 1, true)
+  return e ~= nil and cd:find('.asc', e + 2, true) ~= nil
+end
+
 -- TODO: rewrite this rule, it should not touch headers directly
 rspamd_config.CTYPE_MISSING_DISPOSITION = {
   callback = function(task)
@@ -1060,7 +1091,7 @@ rspamd_config.CTYPE_MISSING_DISPOSITION = {
         local cd = p:get_header('Content-Disposition')
         if (not cd) or (cd and cd:lower():find('^attachment') == nil) then
           local ci = p:get_header('Content-ID')
-          if ci or (#parts > 1 and (cd and cd:find('filename=.+%.asc') ~= nil))
+          if ci or (#parts > 1 and (cd and cd_has_asc_filename(cd)))
           then
             return false
           end

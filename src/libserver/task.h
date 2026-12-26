@@ -148,6 +148,9 @@ enum rspamd_task_stage {
  * privileged message source controls (File/Path/Shm*). Derived solely from
  * the accepted socket and the worker's allow_file_and_shm_inputs option;
  * NEVER from client supplied headers or request metadata.
+ *
+ * The tasks of the controller `/lua` and plugin endpoints never have it over
+ * TCP, whatever the option says.
  */
 #define RSPAMD_TASK_PROTOCOL_FLAG_ALLOW_FILE_SHM_INPUT (1u << 9u)
 /*
@@ -160,7 +163,13 @@ enum rspamd_task_stage {
  * Only codes in the valid HTTP range are honoured.
  */
 #define RSPAMD_TASK_PROTOCOL_FLAG_VERBATIM_ERR_CODE (1u << 10u)
-#define RSPAMD_TASK_PROTOCOL_FLAG_MAX_SHIFT (10u)
+/*
+ * The client has authenticated with the read-only password of the controller.
+ * It may scan messages, but it must not get anything that needs the enable
+ * password on the way: read local files, train or sign.
+ */
+#define RSPAMD_TASK_PROTOCOL_FLAG_READ_ONLY (1u << 11u)
+#define RSPAMD_TASK_PROTOCOL_FLAG_MAX_SHIFT (11u)
 
 #define RSPAMD_TASK_IS_SKIPPED(task) (G_UNLIKELY((task)->flags & RSPAMD_TASK_FLAG_SKIP))
 #define RSPAMD_TASK_IS_SPAMC(task) (G_UNLIKELY((task)->cmd == CMD_CHECK_SPAMC))
@@ -312,6 +321,15 @@ gboolean rspamd_task_load_message(struct rspamd_task *task,
  * @return TRUE if privileged message sources are permitted for this task
  */
 gboolean rspamd_task_allow_file_shm_input(struct rspamd_task *task);
+
+/**
+ * Refuses the request of a task that must not use a privileged message source:
+ * sets task->err to a 400 that is sent verbatim and logs the reason
+ * @param task
+ * @param domain domain of the error
+ * @param what message source for the error text
+ */
+void rspamd_task_deny_file_shm_input(struct rspamd_task *task, GQuark domain, const char *what);
 
 /**
  * Returns TRUE if the task carries any privileged message source control

@@ -20,6 +20,7 @@
 #include "libmime/email_addr.h"
 #include "libmime/content_type.h"
 #include "libmime/mime_headers.h"
+#include "libmime/mime_encoding.h"
 #include "libutil/hash.h"
 #include "libutil/str_util.h"
 #include "libutil/cxx/utf8_util.h"
@@ -308,7 +309,8 @@ LUA_FUNCTION_DEF(util, lower_utf8);
  * RSPAMD_UNICODE_NORM_UNNORMAL = (1 << 0),
  * RSPAMD_UNICODE_NORM_ZERO_SPACES = (1 << 1),
  * RSPAMD_UNICODE_NORM_ERROR = (1 << 2),
- * RSPAMD_UNICODE_NORM_OVERFLOW = (1 << 3)
+ * RSPAMD_UNICODE_NORM_OVERFLOW = (1 << 3),
+ * RSPAMD_UNICODE_NORM_LONG_MARKS = (1 << 4) (a row of more than 30 combining marks is kept as it is)
  */
 LUA_FUNCTION_DEF(util, normalize_utf8);
 
@@ -2196,6 +2198,12 @@ lua_util_to_utf8(lua_State *L)
 	}
 
 	if (t->len > (G_MAXINT32 / 2 - 16)) {
+		lua_pushnil(L);
+		return 1;
+	}
+
+	if (!rspamd_mime_charset_is_safe(charset)) {
+		/* ICU would crash on this input, see rspamd_mime_charset_is_safe */
 		lua_pushnil(L);
 		return 1;
 	}

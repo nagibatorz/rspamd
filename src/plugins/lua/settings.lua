@@ -138,6 +138,46 @@ local function apply_settings(task, to_apply, id, name)
   return true
 end
 
+-- Task flags that describe what rspamd itself has done to the message, so a
+-- client must not be able to assert them through its own settings
+local client_forbidden_flags = {
+  -- Makes the reply carry the message body back (see the `body_block` protocol
+  -- flag); it is only meaningful once task:set_message() has replaced the body
+  message_rewrite = true,
+}
+
+-- Learning needs the enable password (/learnspam, /learnham), so a scan with the read-only one
+-- cannot ask for it either. Settings of the server and flags that rules set are not limited
+local read_only_forbidden_flags = {
+  learn_spam = true,
+  learn_ham = true,
+}
+
+-- Removes the flags above from client supplied settings, in place
+local function sanitize_client_settings(task, settings_obj)
+  if type(settings_obj) ~= 'table' or type(settings_obj.flags) ~= 'table' then
+    return settings_obj
+  end
+
+  local is_read_only = task:has_flag('read_only')
+  local flags = {}
+  for _, fl in ipairs(settings_obj.flags) do
+    -- For task:set_flag a name ends at a NUL byte, so what follows must not hide it here
+    local name = tostring(fl):lower():match('^[%w_]*')
+    if client_forbidden_flags[name] then
+      rspamd_logger.warnx(task, 'ignore flag %s in client supplied settings', fl)
+    elseif is_read_only and read_only_forbidden_flags[name] then
+      rspamd_logger.warnx(task, 'ignore flag %s in client supplied settings: ' ..
+          'learning is not permitted with the read-only password', fl)
+    else
+      flags[#flags + 1] = fl
+    end
+  end
+  settings_obj.flags = flags
+
+  return settings_obj
+end
+
 -- Checks for overridden settings within query params and returns 3 values:
 -- * Apply element
 -- * Settings ID element if found
@@ -158,7 +198,7 @@ local function check_query_settings(task)
         rspamd_logger.warnx(task, "both settings-id '%s' and settings headers are presented, ignore settings-id; ",
             tostring(settings_id))
       end
-      local settings_obj = parser:get_object()
+      local settings_obj = sanitize_client_settings(task, parser:get_object())
 
       -- Treat as low priority
       return settings_obj, nil, 1
@@ -869,7 +909,7 @@ local function process_settings_table(tbl, allow_ids, mempool, is_static)
             local user = {}
             if uname then
               user[1] = {}
-              local localpart, domainpart = string.gmatch(uname, "(.+)@(.+)")()
+              local localpart, domainpart = string.match(uname, "^(.+)@(.+)$")
               if localpart then
                 user[1]["user"] = localpart
                 user[1]["domain"] = domainpart

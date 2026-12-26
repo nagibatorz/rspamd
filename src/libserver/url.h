@@ -60,9 +60,12 @@ enum rspamd_url_flags {
 	RSPAMD_URL_FLAG_REDIRECT_TARGET = 1u << 24u,
 	RSPAMD_URL_FLAG_INVISIBLE = 1u << 25u,
 	RSPAMD_URL_FLAG_SPECIAL = 1u << 26u,
+	/* Found only when a part with a guessed charset is read as clients that do not guess */
+	RSPAMD_URL_FLAG_CHARSET_HIDDEN = 1u << 27u,
 
 };
-#define RSPAMD_URL_MAX_FLAG_SHIFT (26u)
+/* The number of flags: shifts are below it */
+#define RSPAMD_URL_MAX_FLAG_SHIFT (28u)
 
 /*
  * Flags that should propagate from an outer (parent) URL to an inner URL
@@ -117,10 +120,21 @@ struct rspamd_url {
 };
 
 /**
+ * The text that a link shows. It is normalised when it is asked for: links can be
+ * inside of each other, and then each of them shows the same long text
+ */
+struct rspamd_url_visible_part {
+	char *begin; /* Zero terminated, it is somewhere in the buffer */
+	gsize len;
+	gsize buf_len; /* The buffer after this structure, 0 if it has another owner */
+	gboolean is_normalised;
+};
+
+/**
  * Rarely used url fields
  */
 struct rspamd_url_ext {
-	char *visible_part;
+	struct rspamd_url_visible_part *visible_part;
 	struct rspamd_url *linked_url;
 
 	uint16_t port;
@@ -225,6 +239,15 @@ gboolean rspamd_url_find(rspamd_mempool_t *pool,
 						 enum rspamd_url_find_type how,
 						 goffset *url_pos,
 						 gboolean *prefix_added);
+
+/*
+ * Tells whether the first url of a text starts at its very beginning, and extracts it.
+ * The same as rspamd_url_find with RSPAMD_URL_FIND_ALL that gives the position 0, but
+ * the text is not searched for other urls
+ */
+gboolean rspamd_url_find_at_start(rspamd_mempool_t *pool,
+								  const char *begin, gsize len,
+								  char **url_str);
 
 /*
  * Return text representation of url parsing error
@@ -434,6 +457,13 @@ bool rspamd_url_set_add_or_increase(khash_t(rspamd_url_hash) * set,
 									unsigned int max_urls);
 
 /**
+ * Returns the normalised text that a link shows
+ * @param url
+ * @return zero terminated string or NULL if there is no such text
+ */
+const char *rspamd_url_get_visible_part(const struct rspamd_url *url);
+
+/**
  * Same as rspamd_url_set_add_or_increase but returns the existing url if found
  * @param set
  * @param u
@@ -557,6 +587,9 @@ rspamd_url_normalise_keep_length(rspamd_mempool_t *pool, char *input,
 	}
 	if (norm_res & RSPAMD_UNICODE_NORM_ZERO_SPACES) {
 		*url_flags |= RSPAMD_URL_FLAG_ZW_SPACES;
+	}
+	if (norm_res & RSPAMD_UNICODE_NORM_LONG_MARKS) {
+		*url_flags |= RSPAMD_URL_FLAG_OBSCURED;
 	}
 	if (norm_res & RSPAMD_UNICODE_NORM_ERROR) {
 		*url_flags |= RSPAMD_URL_FLAG_OBSCURED;
